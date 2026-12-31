@@ -1,0 +1,30 @@
+{
+  "name": "saci-accessoires-v3",
+  "version": "3.1.4",
+  "private": true,
+  "type": "module",
+  "description": "SACI ACCESSOIRES V3.1.4 — Vercel-compatible Express deployment entry and webhook mode.",
+  "engines": {
+    "node": ">=20.11"
+  },
+  "scripts": {
+    "setup": "node scripts/setup.mjs",
+    "migrate": "node scripts/migrate.mjs",
+    "diagnose:telegram": "node scripts/diagnose-telegram.mjs",
+    "admin:create": "node scripts/create-admin.mjs",
+    "dev": "node --watch server/index.mjs",
+    "start": "node server/index.mjs",
+    "test": "node --test",
+    "check": "node --check index.mjs && node --check server/index.mjs && node --check server/security.mjs && node --check server/telegram-auth.mjs && node --check server/telegram-order-actions.mjs && node --check server/pricing.mjs && node --check server/reviews.mjs && node --check public/app.js && node --check public/admin.js && node --check scripts/migrate.mjs && node --check scripts/setup.mjs && node --check scripts/create-admin.mjs && node --check scripts/diagnose-telegram.mjs && node --check server/telegram-config.mjs && node --check server/phone.mjs && node --check server/social-links.mjs && node --check public/offer-ui.mjs"
+  },
+  "dependencies": {
+    "bcryptjs": "^3.0.2",
+    "cookie-parser": "^1.4.7",
+    "dotenv": "^16.6.1",
+    "express": "^5.1.0",
+    "express-rate-limit": "^8.1.0",
+    "helmet": "^8.1.0",
+    "multer": "^2.0.2",
+    "pg": "^8.16.3"
+  }
+}

@@ -1,0 +1,556 @@
+import 'dotenv/config';
+import express from 'express';
+import helmet from 'helmet';
+import { rateLimit } from 'express-rate-limit';
+import cookieParser from 'cookie-parser';
+import multer from 'multer';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import bcrypt from 'bcryptjs';
+import { pool } from './db.mjs';
+import { calculateItem, isFreeShipping } from './pricing.mjs';
+import { encryptSecret, decryptSecret, sha256, signCallback, verifyCallback } from './security.mjs';
+import { isTelegramGroupAdmin } from './telegram-auth.mjs';
+import { validateTelegramConfigInput, telegramConfigDatabaseError } from './telegram-config.mjs';
+import { validateReviewInput } from './reviews.mjs';
+import { normalizeAlgerianPhone } from './phone.mjs';
+import { normalizeSocialLink, SOCIAL_PLATFORMS } from './social-links.mjs';
+import { parseTelegramOrderAction, applyTelegramOrderAction } from './telegram-order-actions.mjs';
+
+const app = express();
+const isProd = process.env.NODE_ENV === 'production';
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
+app.use(helmet({
+  contentSecurityPolicy: {
+    directives: {
+      defaultSrc: ["'self'"], scriptSrc: ["'self'"], styleSrc: ["'self'"], styleSrcAttr: ["'unsafe-inline'"],
+      imgSrc: ["'self'", 'data:', 'https:'], connectSrc: ["'self'"],
+      fontSrc: ["'self'", 'data:'], objectSrc: ["'none'"], frameAncestors: ["'none'"],
+      upgradeInsecureRequests: isProd ? [] : null
+    }
+  }, crossOriginEmbedderPolicy: false
+}));
+app.use(express.json({ limit: '1mb' }));
+app.use(cookieParser());
+app.use(express.static(fileURLToPath(new URL('../public', import.meta.url))));
+app.get('/admin', (_req,res) => {
+  if (process.env.VERCEL) return res.redirect(307, '/admin.html');
+  return res.sendFile(fileURLToPath(new URL('../public/admin.html', import.meta.url)));
+});
+app.use('/api/admin/login', rateLimit({ windowMs: 15 * 60 * 1000, limit: 8, standardHeaders: 'draft-7', legacyHeaders: false }));
+app.use('/api/orders', rateLimit({ windowMs: 10 * 60 * 1000, limit: 20, standardHeaders: 'draft-7', legacyHeaders: false }));
+app.use('/api/reviews', rateLimit({ windowMs: 60 * 60 * 1000, limit: 8, standardHeaders: 'draft-7', legacyHeaders: false }));
+
+const COOKIE = 'saci_admin';
+const mediaUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 3 * 1024 * 1024, files: 8 },
+  fileFilter: (_req, file, cb) => cb(null, ['image/jpeg','image/png','image/webp','image/avif','image/gif'].includes(file.mimetype))
+});
+const statuses = new Set(['new','confirmed','no_answer','rejected','shipped','delivered']);
+const statusArabic = { new:'جديد', confirmed:'تم تأكيد الطلب', no_answer:'لم يرد', rejected:'تم إلغاء الطلب', shipped:'تم الشحن', delivered:'تم التسليم' };
+let telegramPollingActive = false;
+let telegramPollingOffset = 0;
+let telegramPollingStop = false;
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const money = n => `${Number(n || 0).toLocaleString('ar-DZ')} دج`;
+const json = (res, data, status=200) => res.status(status).json(data);
+
+async function adminAuth(req, res, next) {
+  try {
+    const token = req.cookies[COOKIE];
+    if (!token) return json(res, { error: 'يرجى تسجيل الدخول' }, 401);
+    const result = await pool.query(
+      'SELECT s.csrf_token,s.admin_id,a.email FROM admin_sessions s JOIN admins a ON a.id=s.admin_id WHERE s.token_hash=$1 AND s.expires_at>NOW()',
+      [sha256(token)]
+    );
+    if (!result.rowCount) return json(res, { error: 'انتهت الجلسة، يرجى تسجيل الدخول مجدداً' }, 401);
+    req.admin = result.rows[0];
+    if (!['GET','HEAD','OPTIONS'].includes(req.method) && req.headers['x-csrf-token'] !== req.admin.csrf_token) {
+      return json(res, { error: 'تعذر التحقق من الطلب؛ حدّث الصفحة وحاول مجدداً' }, 403);
+    }
+    next();
+  } catch (err) { next(err); }
+}
+
+async function getSetting(key, fallback=null) {
+  const r = await pool.query('SELECT value FROM store_settings WHERE key=$1', [key]);
+  return r.rowCount ? r.rows[0].value : fallback;
+}
+async function getTelegramConfig({ decryptToken = true } = {}) {
+  const r = await pool.query('SELECT * FROM telegram_config WHERE id=1');
+  const row = r.rows[0] || {};
+  // The admin settings screen only needs metadata. Do not decrypt secrets just to render it.
+  const token = decryptToken && row.bot_token_enc ? decryptSecret(row.bot_token_enc) : null;
+  return { ...row, token };
+}
+async function telegramCall(method, payload={}, timeoutMs=12000) {
+  const config = await getTelegramConfig();
+  if (!config.token) throw new Error('أدخل Bot Token أولاً من إعدادات Telegram.');
+  const response = await fetch(`https://api.telegram.org/bot${config.token}/${method}`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload), signal: AbortSignal.timeout(timeoutMs)
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.ok) throw new Error(data.description || `Telegram API error (${response.status})`);
+  return data.result;
+}
+async function logNotification(orderId, recipient, event, status, details='') {
+  try { await pool.query('INSERT INTO notification_logs(order_id,recipient,event,status,details) VALUES($1,$2,$3,$4,$5)', [orderId, recipient, event, status, String(details).slice(0,1000)]); } catch (e) { console.error('Notification log error:', e.message); }
+}
+function callbackFor(orderId, status) {
+  const value = `${orderId}.${status}`;
+  return `s1.${value}.${signCallback(value)}`;
+}
+function escapeHtml(s='') { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+async function notifyOrder(order) {
+  const config = await getTelegramConfig();
+  if (!config.notifications_enabled || !config.token) return;
+  const recipients = [...new Set([config.group_chat_id].filter(Boolean))];
+  if (!recipients.length) return;
+  const items = typeof order.items === 'string' ? JSON.parse(order.items) : order.items;
+  const lines = items.map(i => `• ${escapeHtml(i.title)} × ${i.quantity}${i.freeQty?` + ${i.freeQty} مجاناً`:''}${i.color ? ` — ${escapeHtml(i.color)}` : ''}: ${money(i.total)}`).join('\n');
+  const msg = `🛍️ <b>طلب جديد ${escapeHtml(order.order_no)}</b>\n\n<b>الزبون:</b> ${escapeHtml(order.customer_name)}\n<b>الهاتف:</b> ${escapeHtml(order.phone)}\n<b>الولاية:</b> ${escapeHtml(order.wilaya_name)}\n<b>البلدية:</b> ${escapeHtml(order.commune_name)}\n<b>التوصيل:</b> ${order.delivery_type === 'home' ? 'للمنزل' : 'للمكتب'}\n\n<b>المنتجات:</b>\n${lines}\n\n<b>قيمة المنتجات:</b> ${money(order.subtotal)}\n<b>التوصيل:</b> ${money(order.shipping_cost)}\n<b>الإجمالي:</b> <b>${money(order.total)}</b>`;
+  const keyboard = [[
+    { text: '✅ تأكيد الطلب', callback_data: callbackFor(order.id,'confirmed') },
+    { text: '📵 لم يرد', callback_data: callbackFor(order.id,'no_answer') },
+    { text: '❌ إلغاء الطلب', callback_data: callbackFor(order.id,'rejected') }
+  ]];
+  for (const recipient of recipients) {
+    try {
+      await telegramCall('sendMessage', { chat_id: recipient, text: msg, parse_mode: 'HTML', reply_markup: { inline_keyboard: keyboard } });
+      await logNotification(order.id, recipient, 'new_order', 'sent');
+    } catch (err) { await logNotification(order.id, recipient, 'new_order', 'failed', err.message); }
+  }
+}
+
+
+async function answerTelegramCallback(query, text, showAlert=false) {
+  if (!query?.id) return;
+  try {
+    await telegramCall('answerCallbackQuery', {
+      callback_query_id: query.id,
+      text: String(text || '').slice(0, 190),
+      ...(showAlert ? { show_alert: true } : {})
+    });
+  } catch (error) {
+    console.error('Telegram callback acknowledgement failed:', error.message);
+  }
+}
+
+async function processTelegramCallbackQuery(query) {
+  if (!query?.id) return;
+  const config = await getTelegramConfig();
+  const userId = String(query.from?.id || '');
+  const chatId = String(query.message?.chat?.id || '');
+  const chatType = query.message?.chat?.type;
+  if (!userId || chatId !== String(config.group_chat_id || '') || !['group','supergroup'].includes(chatType) || !query.message?.from?.is_bot) {
+    await answerTelegramCallback(query, 'هذه الأزرار تعمل داخل مجموعة المتجر المرتبطة فقط.', true);
+    return;
+  }
+
+  let member;
+  try {
+    member = await telegramCall('getChatMember', { chat_id: config.group_chat_id, user_id: Number(userId) });
+  } catch (error) {
+    await logNotification(null, userId, 'telegram_admin_check', 'failed', error.message);
+    await answerTelegramCallback(query, 'تعذر التحقق من صلاحياتك. تأكد أن البوت مشرف في المجموعة.', true);
+    return;
+  }
+  if (!isTelegramGroupAdmin(member)) {
+    await answerTelegramCallback(query, 'غير مسموح: قبول الطلبات متاح لمشرفي المجموعة فقط.', true);
+    return;
+  }
+
+  const action = parseTelegramOrderAction(query.data, verifyCallback);
+  if (!action) {
+    await answerTelegramCallback(query, 'زر الطلب غير صالح أو انتهت صلاحيته.', true);
+    return;
+  }
+
+  // The DB is the source of truth. Only a currently open order can be changed by a Telegram button.
+  const updated = await applyTelegramOrderAction(pool, action);
+  if (!updated) {
+    await answerTelegramCallback(query, 'تم التعامل مع الطلب مسبقاً أو أنه غير موجود.');
+    try {
+      await telegramCall('editMessageReplyMarkup', {
+        chat_id: query.message.chat.id,
+        message_id: query.message.message_id,
+        reply_markup: { inline_keyboard: [] }
+      });
+    } catch {}
+    return;
+  }
+
+  const adminName = [query.from?.first_name, query.from?.last_name].filter(Boolean).join(' ') || `ID ${userId}`;
+  await answerTelegramCallback(query, `${updated.order_no}: ${statusArabic[updated.status]}`);
+  const oldText = String(query.message?.text || query.message?.caption || 'طلب SACI ACCESSOIRES');
+  const newText = `${oldText}\n\n<b>حالة الطلب: ${statusArabic[updated.status]}</b>\n<b>تم التحديث بواسطة:</b> ${escapeHtml(adminName)}`;
+  try {
+    await telegramCall('editMessageText', {
+      chat_id: query.message.chat.id,
+      message_id: query.message.message_id,
+      text: newText.slice(0, 3900),
+      parse_mode: 'HTML',
+      reply_markup: { inline_keyboard: [] }
+    });
+  } catch (error) {
+    console.error('Telegram order message update failed:', error.message);
+    try {
+      await telegramCall('editMessageReplyMarkup', {
+        chat_id: query.message.chat.id,
+        message_id: query.message.message_id,
+        reply_markup: { inline_keyboard: [] }
+      });
+    } catch {}
+  }
+  await logNotification(action.orderId, userId, 'order_status_callback', 'success', `${updated.status}; administrator=${member.status}`);
+}
+
+/**
+ * Local development cannot receive Telegram webhooks on localhost. When no webhook is
+ * configured, use Bot API long polling locally. On deployed production hosts, webhooks
+ * remain authoritative. If a webhook already exists, local polling is deliberately skipped.
+ */
+async function startLocalTelegramPolling() {
+  const explicitlyPolling = process.env.TELEGRAM_UPDATE_MODE === 'polling';
+  if (telegramPollingActive || (isProd && !explicitlyPolling)) return;
+  telegramPollingActive = true;
+  try {
+    const config = await getTelegramConfig();
+    if (!config.token || !config.notifications_enabled) return;
+    const webhookInfo = await telegramCall('getWebhookInfo');
+    if (webhookInfo?.url) {
+      console.log('[Telegram] Active webhook detected; local long polling skipped.');
+      return;
+    }
+    console.log('[Telegram] Local long polling enabled; Telegram buttons will update PostgreSQL.');
+    while (!telegramPollingStop) {
+      const updates = await telegramCall('getUpdates', {
+        offset: telegramPollingOffset,
+        timeout: 20,
+        allowed_updates: ['callback_query']
+      }, 30000);
+      for (const update of updates || []) {
+        if (update.callback_query) await processTelegramCallbackQuery(update.callback_query);
+        telegramPollingOffset = Number(update.update_id) + 1;
+      }
+    }
+  } catch (error) {
+    if (!telegramPollingStop) {
+      console.error('[Telegram] Local polling stopped temporarily:', error.message);
+      setTimeout(() => {
+        telegramPollingActive = false;
+        void startLocalTelegramPolling();
+      }, 7000).unref?.();
+      return;
+    }
+  } finally {
+    if (!telegramPollingStop) telegramPollingActive = false;
+  }
+}
+
+app.get('/api/health', async (_req, res) => {
+  try { await pool.query('SELECT 1'); json(res, { ok: true, database: 'connected', appVersion: '3.1.4' }); }
+  catch { json(res, { ok: false, database: 'unavailable' }, 503); }
+});
+
+app.get('/api/storefront', async (_req, res, next) => {
+  try {
+    const [p, settings] = await Promise.all([
+      pool.query('SELECT id,title,description,category,price,compare_at_price,colors,images,offers,featured FROM products WHERE active=true ORDER BY featured DESC,created_at DESC'),
+      pool.query("SELECT key,value FROM store_settings WHERE key IN ('hero_title','hero_subtitle','announcement_messages','hero_slides','store_name','store_description','store_logo','logo_shape','social_tiktok','social_instagram','social_facebook','social_whatsapp')")
+    ]);
+    const mapped = Object.fromEntries(settings.rows.map(r=>[r.key,r.value]));
+    json(res, { products:p.rows, settings:mapped });
+  } catch (e) { next(e); }
+});
+app.get('/api/products/:id', async (req, res, next) => {
+  try {
+    const r = await pool.query('SELECT id,title,description,category,price,compare_at_price,colors,images,offers FROM products WHERE id=$1 AND active=true', [req.params.id]);
+    if (!r.rowCount) return json(res,{error:'المنتج غير موجود'},404);
+    json(res,r.rows[0]);
+  } catch(e){next(e);}
+});
+// Public reviews: pending reviews are never visible to visitors.
+app.get('/api/reviews', async (req, res, next) => {
+  try {
+    const scope = String(req.query.scope || 'store');
+    if (scope === 'store') {
+      const r = await pool.query("SELECT id,customer_name,rating,comment,created_at FROM product_reviews WHERE approved=TRUE AND product_id IS NULL ORDER BY created_at DESC LIMIT 30");
+      return json(res, r.rows);
+    }
+    return json(res, { error: 'نطاق التقييم غير صالح' }, 400);
+  } catch (e) { next(e); }
+});
+app.get('/api/products/:id/reviews', async (req, res, next) => {
+  try {
+    if (!/^\d+$/.test(String(req.params.id))) return json(res, { error: 'معرّف المنتج غير صالح' }, 400);
+    const r = await pool.query("SELECT id,customer_name,rating,comment,created_at FROM product_reviews WHERE approved=TRUE AND product_id=$1 ORDER BY created_at DESC LIMIT 30", [req.params.id]);
+    json(res, r.rows);
+  } catch (e) { next(e); }
+});
+app.post('/api/reviews', async (req, res, next) => {
+  try {
+    // Honeypot field: silently accept automated form submissions without storing them.
+    if (String(req.body?.website || '').trim()) return json(res, { ok: true, message: 'شكراً لمشاركتك رأيك.' }, 202);
+    const normalized = validateReviewInput(req.body || {});
+    if (!normalized.ok) return json(res, { error: normalized.error }, 400);
+    const { name, rating, comment, productId } = normalized.value;
+    if (productId !== null) {
+      const product = await pool.query('SELECT id FROM products WHERE id=$1 AND active=TRUE', [productId]);
+      if (!product.rowCount) return json(res, { error: 'المنتج غير متاح للتقييم.' }, 404);
+    }
+    await pool.query('INSERT INTO product_reviews(product_id,customer_name,rating,comment) VALUES($1,$2,$3,$4)', [productId, name, rating, comment]);
+    json(res, { ok: true, message: 'شكراً لك! تم استلام تقييمك وسيظهر بعد مراجعته من الإدارة.' }, 201);
+  } catch (e) { next(e); }
+});
+
+app.get('/api/locations/wilayas', async (_req,res,next)=>{
+  try { const r=await pool.query('SELECT code,name_ar FROM wilayas ORDER BY sort_order'); json(res,r.rows); } catch(e){next(e);}
+});
+app.get('/api/locations/communes', async (req,res,next)=>{
+  try {
+    if (!/^\d{2}$/.test(String(req.query.wilaya||''))) return json(res,{error:'رمز الولاية غير صالح'},400);
+    const r=await pool.query('SELECT name_ar FROM communes WHERE wilaya_code=$1 ORDER BY name_ar',[req.query.wilaya]);
+    json(res,r.rows.map(x=>x.name_ar));
+  } catch(e){next(e);}
+});
+app.get('/api/delivery-rate', async(req,res,next)=>{try{const code=String(req.query.wilayaCode||'');const commune=String(req.query.communeName||'').trim();const type=req.query.type==='office'?'office':'home';if(!/^\d{2}$/.test(code)||!commune)return json(res,{available:false},200);const exact=await pool.query('SELECT home_price,office_price FROM delivery_rates WHERE wilaya_code=$1 AND commune_name=$2',[code,commune]);const general=await pool.query("SELECT home_price,office_price FROM delivery_rates WHERE wilaya_code=$1 AND commune_name=''",[code]);const row=exact.rowCount?exact.rows[0]:general.rows[0];const field=type+'_price';const value=exact.rows[0]?.[field] ?? general.rows[0]?.[field];json(res,{available:value!==null&&value!==undefined,price:value??null});}catch(e){next(e);}});
+
+app.post('/api/orders', async (req,res,next)=>{
+  const client=await pool.connect();
+  try {
+    const body = req.body || {};
+    const customerName = String(body.customerName || '').trim();
+    const phone = normalizeAlgerianPhone(body.phone);
+    const wilayaCode = String(body.wilayaCode || '');
+    const communeName = String(body.communeName || '').trim();
+    const address = String(body.address || '');
+    const deliveryType = body.deliveryType || 'home';
+    const items = body.items || [];
+    const notes = String(body.notes || '');
+    if (customerName.length < 3 || customerName.length > 120 || !phone || !/^\d{2}$/.test(wilayaCode) || !communeName || !['home','office'].includes(deliveryType) || !Array.isArray(items) || !items.length || items.length > 30 || !items.every(line => line && typeof line === 'object')) {
+      return json(res,{error:'تحقق من الاسم والهاتف والولاية والبلدية والمنتجات'},400);
+    }
+    const cleanPhone=phone;
+    await client.query('BEGIN');
+    const location=await client.query('SELECT w.name_ar FROM wilayas w JOIN communes c ON c.wilaya_code=w.code WHERE w.code=$1 AND c.name_ar=$2',[wilayaCode,communeName.trim()]);
+    if(!location.rowCount) throw Object.assign(new Error('البلدية لا تتبع الولاية المختارة'),{status:400});
+    const ids=items.map(x=>Number(x.productId));
+    if(ids.some(x=>!Number.isInteger(x)||x<=0)) throw Object.assign(new Error('منتج غير صالح'),{status:400});
+    const products=await client.query('SELECT * FROM products WHERE id=ANY($1::bigint[]) AND active=true FOR UPDATE',[ids]);
+    if(products.rowCount!==new Set(ids).size) throw Object.assign(new Error('أحد المنتجات لم يعد متاحاً'),{status:400});
+    const byId=new Map(products.rows.map(p=>[String(p.id),p]));
+    let subtotal=0; const itemSnapshots=[]; let freeShip=false;
+    for(const line of items){
+      const p=byId.get(String(line.productId));
+      const quantity = Number(line.quantity);
+      if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity > 99) throw Object.assign(new Error('الكمية يجب أن تكون بين 1 و99 قطعة'), { status: 400 });
+      const offerIndex = line.offerIndex === undefined ? -1 : Number(line.offerIndex);
+      if (!Number.isInteger(offerIndex) || offerIndex < -1) throw Object.assign(new Error('العرض المحدد غير صالح'), { status: 400 });
+      const calc=calculateItem(p, quantity, offerIndex);
+      const color=String(line.color||'').trim();
+      const colors=Array.isArray(p.colors)?p.colors:[];
+      if (colors.length && !color) throw Object.assign(new Error(`اختر لون المنتج ${p.title}`), { status: 400 });
+      if(color && !colors.some(c=>c.name===color)) throw Object.assign(new Error(`اللون المحدد غير متوفر للمنتج ${p.title}`),{status:400});
+      const fulfilledQuantity = calc.quantity + calc.freeQty;
+      if (p.stock !== null && p.stock !== undefined) {
+        const stockUpdate = await client.query('UPDATE products SET stock=stock-$1,updated_at=NOW() WHERE id=$2 AND stock >= $1 RETURNING stock', [fulfilledQuantity, p.id]);
+        if (!stockUpdate.rowCount) throw Object.assign(new Error(`الكمية المتاحة من ${p.title} غير كافية`), { status: 409 });
+        p.stock = stockUpdate.rows[0].stock;
+      }
+      subtotal+=calc.total; freeShip ||= isFreeShipping([{product:p,quantity:calc.quantity,offerIndex}]);
+      itemSnapshots.push({productId:p.id,title:p.title,quantity:calc.quantity,totalQuantity:fulfilledQuantity,color,unitPrice:calc.unitPrice,total:calc.total,freeQty:calc.freeQty,offerLabel:calc.offer?.label||null,offerIndex:calc.offerIndex,images:p.images||[]});
+    }
+    const specific=await client.query('SELECT home_price,office_price FROM delivery_rates WHERE wilaya_code=$1 AND commune_name=$2',[wilayaCode,communeName.trim()]);
+    const general=await client.query("SELECT home_price,office_price FROM delivery_rates WHERE wilaya_code=$1 AND commune_name=''",[wilayaCode]);
+    const rate=specific.rowCount?specific.rows[0]:general.rows[0];
+    const rateField=deliveryType==='home'?'home_price':'office_price';const shippingValue=(specific.rows[0]?.[rateField] ?? general.rows[0]?.[rateField]);
+    if(shippingValue===null||shippingValue===undefined) throw Object.assign(new Error('لم تحدد الإدارة سعر التوصيل لهذه البلدية بعد، تواصل معنا أو اختر بلدية أخرى'),{status:409});
+    const shipping=freeShip?0:Number(shippingValue);
+    const orderNo=`SA-${new Date().getFullYear()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+    const saved=await client.query(`INSERT INTO orders(order_no,customer_name,phone,wilaya_code,wilaya_name,commune_name,address,delivery_type,subtotal,shipping_cost,total,items,notes)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13) RETURNING *`,
+      [orderNo,customerName.trim().slice(0,120),cleanPhone,wilayaCode,location.rows[0].name_ar,communeName.trim(),String(address).slice(0,500),deliveryType,subtotal,shipping,subtotal+shipping,JSON.stringify(itemSnapshots),String(notes).slice(0,500)]);
+    await client.query('COMMIT');
+    notifyOrder(saved.rows[0]).catch(e=>console.error('Telegram notification failure:',e.message));
+    json(res,{ok:true,orderNo,subtotal,shipping,total:subtotal+shipping},201);
+  } catch(e) {
+    await client.query('ROLLBACK').catch(()=>{});
+    json(res,{error:e.status?e.message:'تعذر تسجيل الطلب الآن، حاول مجدداً'},e.status||500);
+    if(!e.status) console.error('Order creation error:',e);
+  } finally {client.release();}
+});
+
+app.post('/api/admin/login', async (req,res,next)=>{
+  try {
+    const email=String(req.body?.email||'').trim().toLowerCase(); const password=String(req.body?.password||'');
+    const r=await pool.query('SELECT id,email,password_hash FROM admins WHERE email=$1',[email]);
+    if(!r.rowCount || !(await bcrypt.compare(password,r.rows[0].password_hash))) return json(res,{error:'بيانات الدخول غير صحيحة'},401);
+    const token=crypto.randomBytes(32).toString('base64url'); const csrf=crypto.randomBytes(24).toString('base64url');
+    await pool.query('INSERT INTO admin_sessions(token_hash,admin_id,csrf_token,expires_at) VALUES($1,$2,$3,NOW()+INTERVAL \'12 hours\')',[sha256(token),r.rows[0].id,csrf]);
+    res.cookie(COOKIE,token,{httpOnly:true,secure:isProd,sameSite:'lax',path:'/',maxAge:12*60*60*1000});
+    json(res,{ok:true,email:r.rows[0].email,csrfToken:csrf});
+  } catch(e){next(e);}
+});
+app.post('/api/admin/logout',adminAuth,async(req,res,next)=>{
+  try {await pool.query('DELETE FROM admin_sessions WHERE token_hash=$1',[sha256(req.cookies[COOKIE])]);res.clearCookie(COOKIE,{httpOnly:true,secure:isProd,sameSite:'lax',path:'/'});json(res,{ok:true});}catch(e){next(e);}
+});
+app.get('/api/admin/me',adminAuth,(req,res)=>json(res,{email:req.admin.email,csrfToken:req.admin.csrf_token}));
+
+app.get('/api/admin/products',adminAuth,async(_req,res,next)=>{try{const r=await pool.query('SELECT * FROM products ORDER BY created_at DESC');json(res,r.rows);}catch(e){next(e);}});
+function normalizeProduct(body){
+  const title=String(body.title||'').trim(); const price=Number(body.price);
+  if(!title||title.length>180||!Number.isSafeInteger(price)||price<0) throw Object.assign(new Error('أدخل اسم المنتج وسعراً صحيحاً بالدينار'),{status:400});
+  const compareRaw=body.compareAtPrice===''||body.compareAtPrice==null?null:Number(body.compareAtPrice);
+  if(compareRaw!==null&&(!Number.isSafeInteger(compareRaw)||compareRaw<0)) throw Object.assign(new Error('السعر قبل التخفيض يجب أن يكون رقماً صحيحاً'),{status:400});
+  const stockRaw=body.stock===''||body.stock==null?null:Number(body.stock);
+  if(stockRaw!==null&&(!Number.isSafeInteger(stockRaw)||stockRaw<0)) throw Object.assign(new Error('المخزون يجب أن يكون عدداً صحيحاً غير سالب'),{status:400});
+  const colors=Array.isArray(body.colors)?body.colors.map(c=>({name:String(c.name||'').trim().slice(0,40),hex:/^#[0-9a-f]{6}$/i.test(c.hex)?c.hex:'#777777'})).filter(c=>c.name).slice(0,30):[];
+  const images=Array.isArray(body.images)?body.images.filter(x=>typeof x==='string'&&/^\/api\/media\/\d+$/.test(x)).slice(0,8):[];
+  const offers=Array.isArray(body.offers)?body.offers.filter(o=>['quantity','buy_get','free_shipping'].includes(o.type)).slice(0,20).map(o=>{
+    const int=(value,fallback,min=1)=>{const n=Number(value);return Number.isSafeInteger(n)&&n>=min?n:fallback;};
+    const base={type:o.type,label:String(o.label||'').slice(0,100)};
+    if(o.type==='quantity')return {...base,minQty:int(o.minQty,2),unitPrice:int(o.unitPrice,0,0)};
+    if(o.type==='buy_get')return {...base,buyQty:int(o.buyQty,4),freeQty:int(o.freeQty,1)};
+    return {...base,minQty:int(o.minQty,3)};
+  }):[];
+  return {title,description:String(body.description||'').slice(0,5000),category:String(body.category||'عام').trim().slice(0,80)||'عام',price,compare_at_price:compareRaw,stock:stockRaw,colors,images,offers,featured:Boolean(body.featured),active:body.active!==false};
+}
+app.post('/api/admin/products',adminAuth,async(req,res,next)=>{
+  try{const p=normalizeProduct(req.body);const r=await pool.query(`INSERT INTO products(title,description,category,price,compare_at_price,stock,colors,images,offers,featured,active) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9::jsonb,$10,$11) RETURNING *`,[p.title,p.description,p.category,p.price,p.compare_at_price,p.stock,JSON.stringify(p.colors),JSON.stringify(p.images),JSON.stringify(p.offers),p.featured,p.active]);json(res,r.rows[0],201);}catch(e){json(res,{error:e.status?e.message:'تعذر حفظ المنتج'},e.status||500);if(!e.status)console.error(e);}
+});
+app.put('/api/admin/products/:id',adminAuth,async(req,res,next)=>{
+  try{const p=normalizeProduct(req.body);const r=await pool.query(`UPDATE products SET title=$1,description=$2,category=$3,price=$4,compare_at_price=$5,stock=$6,colors=$7::jsonb,images=$8::jsonb,offers=$9::jsonb,featured=$10,active=$11,updated_at=NOW() WHERE id=$12 RETURNING *`,[p.title,p.description,p.category,p.price,p.compare_at_price,p.stock,JSON.stringify(p.colors),JSON.stringify(p.images),JSON.stringify(p.offers),p.featured,p.active,req.params.id]);if(!r.rowCount)return json(res,{error:'المنتج غير موجود'},404);json(res,r.rows[0]);}catch(e){json(res,{error:e.status?e.message:'تعذر تعديل المنتج'},e.status||500);if(!e.status)console.error(e);}
+});
+app.delete('/api/admin/products/:id',adminAuth,async(req,res,next)=>{try{const r=await pool.query('UPDATE products SET active=false,updated_at=NOW() WHERE id=$1 RETURNING id',[req.params.id]);if(!r.rowCount)return json(res,{error:'المنتج غير موجود'},404);json(res,{ok:true});}catch(e){next(e);}});
+function validImageBytes(file){
+  const b=file.buffer;
+  if(file.mimetype==='image/jpeg')return b.length>=3&&b[0]===0xff&&b[1]===0xd8&&b[2]===0xff;
+  if(file.mimetype==='image/png')return b.length>=8&&b.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]));
+  if(file.mimetype==='image/gif')return b.length>=6&&['GIF87a','GIF89a'].includes(b.subarray(0,6).toString('ascii'));
+  if(file.mimetype==='image/webp')return b.length>=12&&b.subarray(0,4).toString('ascii')==='RIFF'&&b.subarray(8,12).toString('ascii')==='WEBP';
+  if(file.mimetype==='image/avif')return b.length>=12&&b.subarray(4,8).toString('ascii')==='ftyp'&&/^(avif|avis|mif1)$/.test(b.subarray(8,12).toString('ascii'));
+  return false;
+}
+app.post('/api/admin/media',adminAuth,mediaUpload.array('images',8),async(req,res,next)=>{
+  try{if(!req.files?.length)return json(res,{error:'اختر صورة واحدة على الأقل'},400);const invalid=req.files.find(file=>!validImageBytes(file));if(invalid)return json(res,{error:`محتوى الملف ${invalid.originalname} لا يبدو صورة صالحة.`},400);const saved=[];for(const file of req.files){const r=await pool.query('INSERT INTO media(mime_type,data) VALUES($1,$2) RETURNING id',[file.mimetype,file.buffer]);saved.push({url:`/api/media/${r.rows[0].id}`,mimeType:file.mimetype,size:file.size});}json(res,{images:saved},201);}catch(e){next(e);}
+});
+app.get('/api/media/:id',async(req,res,next)=>{try{const r=await pool.query('SELECT mime_type,data FROM media WHERE id=$1',[req.params.id]);if(!r.rowCount)return res.sendStatus(404);res.set('Content-Type',r.rows[0].mime_type);res.set('Cache-Control','public,max-age=31536000,immutable');res.send(r.rows[0].data);}catch(e){next(e);}});
+
+app.get('/api/admin/orders',adminAuth,async(req,res,next)=>{try{const r=await pool.query('SELECT * FROM orders ORDER BY created_at DESC LIMIT 500');json(res,r.rows);}catch(e){next(e);}});
+app.get('/api/admin/reviews', adminAuth, async (_req, res, next) => {
+  try {
+    const r = await pool.query(`SELECT r.id,r.product_id,r.customer_name,r.rating,r.comment,r.approved,r.created_at,p.title AS product_title
+      FROM product_reviews r LEFT JOIN products p ON p.id=r.product_id ORDER BY r.approved ASC,r.created_at DESC LIMIT 500`);
+    json(res, r.rows);
+  } catch (e) { next(e); }
+});
+app.patch('/api/admin/reviews/:id', adminAuth, async (req, res, next) => {
+  try {
+    if (typeof req.body?.approved !== 'boolean') return json(res, { error: 'حالة المراجعة غير صحيحة' }, 400);
+    const r = await pool.query('UPDATE product_reviews SET approved=$1,moderated_at=NOW() WHERE id=$2 RETURNING id,approved', [req.body.approved, req.params.id]);
+    if (!r.rowCount) return json(res, { error: 'التقييم غير موجود' }, 404);
+    json(res, { ok: true, ...r.rows[0] });
+  } catch (e) { next(e); }
+});
+app.delete('/api/admin/reviews/:id', adminAuth, async (req, res, next) => {
+  try {
+    const r = await pool.query('DELETE FROM product_reviews WHERE id=$1 RETURNING id', [req.params.id]);
+    if (!r.rowCount) return json(res, { error: 'التقييم غير موجود' }, 404);
+    json(res, { ok: true });
+  } catch (e) { next(e); }
+});
+
+app.patch('/api/admin/orders/:id/status',adminAuth,async(req,res,next)=>{try{const status=String(req.body?.status||'');if(!statuses.has(status))return json(res,{error:'حالة الطلب غير صالحة'},400);const r=await pool.query('UPDATE orders SET status=$1,updated_at=NOW() WHERE id=$2 RETURNING *',[status,req.params.id]);if(!r.rowCount)return json(res,{error:'الطلب غير موجود'},404);json(res,r.rows[0]);}catch(e){next(e);}});
+
+app.get('/api/admin/delivery',adminAuth,async(_req,res,next)=>{try{const w=await pool.query('SELECT code,name_ar FROM wilayas ORDER BY sort_order');const rates=await pool.query('SELECT wilaya_code,commune_name,home_price,office_price FROM delivery_rates');json(res,{wilayas:w.rows,rates:rates.rows});}catch(e){next(e);}});
+app.put('/api/admin/delivery',adminAuth,async(req,res,next)=>{try{
+  const code=String(req.body?.wilayaCode||'');const commune=String(req.body?.communeName||'').trim();const home=req.body?.homePrice===''||req.body?.homePrice==null?null:Number(req.body.homePrice);const office=req.body?.officePrice===''||req.body?.officePrice==null?null:Number(req.body.officePrice);
+  if(!/^\d{2}$/.test(code)||[home,office].some(v=>v!==null&&(!Number.isInteger(v)||v<0||v>100000)))return json(res,{error:'تحقق من رمز الولاية وأسعار التوصيل'},400);
+  if(commune){const c=await pool.query('SELECT 1 FROM communes WHERE wilaya_code=$1 AND name_ar=$2',[code,commune]);if(!c.rowCount)return json(res,{error:'البلدية غير تابعة لهذه الولاية'},400);}
+  const r=await pool.query(`INSERT INTO delivery_rates(wilaya_code,commune_name,home_price,office_price) VALUES($1,$2,$3,$4) ON CONFLICT(wilaya_code,commune_name) DO UPDATE SET home_price=EXCLUDED.home_price,office_price=EXCLUDED.office_price,updated_at=NOW() RETURNING *`,[code,commune,home,office]);json(res,r.rows[0]);
+}catch(e){next(e);}});
+app.delete('/api/admin/delivery',adminAuth,async(req,res,next)=>{try{await pool.query('DELETE FROM delivery_rates WHERE wilaya_code=$1 AND commune_name=$2',[req.body.wilayaCode,req.body.communeName||'']);json(res,{ok:true});}catch(e){next(e);}});
+app.get('/api/admin/communes',adminAuth,async(req,res,next)=>{try{const r=await pool.query('SELECT name_ar FROM communes WHERE wilaya_code=$1 ORDER BY name_ar',[req.query.wilaya]);json(res,r.rows.map(x=>x.name_ar));}catch(e){next(e);}});
+
+app.get('/api/admin/telegram',adminAuth,async(_req,res,next)=>{try{const c=await getTelegramConfig({decryptToken:false});json(res,{configured:Boolean(c.bot_token_enc),tokenMasked:c.bot_token_enc?'•••••••• (محفوظ بأمان)':'غير محفوظ',groupChatId:c.group_chat_id||'',enabled:c.notifications_enabled,webhookSecretConfigured:Boolean(process.env.TELEGRAM_WEBHOOK_SECRET)});}catch(e){next(e);}});
+app.put('/api/admin/telegram',adminAuth,async(req,res)=>{
+  const input=validateTelegramConfigInput(req.body||{});
+  if(!input.ok)return json(res,{error:input.error,code:'TELEGRAM_INPUT_INVALID'},400);
+  const {token,group}=input;
+  try{
+    const prior=await pool.query('SELECT bot_token_enc FROM telegram_config WHERE id=1');
+    let encrypted=prior.rows[0]?.bot_token_enc||null;
+    if(token){
+      try { encrypted=encryptSecret(token); }
+      catch(error){
+        if(String(error.message).includes('APP_ENCRYPTION_KEY'))return json(res,{error:'مفتاح APP_ENCRYPTION_KEY غير مضبوط أو غير صالح في ملف .env. انسخ ملف .env الأصلي كاملاً ولا تنشئ مفتاحاً جديداً إذا كان لديك توكن مشفر سابقاً.',code:'ENCRYPTION_KEY_INVALID'},500);
+        throw error;
+      }
+    }
+    if(!encrypted)return json(res,{error:'لا يوجد Bot Token محفوظ. أدخل التوكن كاملاً من BotFather ثم اضغط حفظ.',code:'BOT_TOKEN_REQUIRED'},400);
+    await pool.query(`INSERT INTO telegram_config(id,bot_token_enc,group_chat_id,notifications_enabled,updated_at)
+      VALUES(1,$1,$2,$3,NOW())
+      ON CONFLICT(id) DO UPDATE SET bot_token_enc=EXCLUDED.bot_token_enc,group_chat_id=EXCLUDED.group_chat_id,notifications_enabled=EXCLUDED.notifications_enabled,updated_at=NOW()`,
+      [encrypted,group,req.body?.enabled!==false]);
+    void startLocalTelegramPolling();
+    return json(res,{ok:true,message:'تم حفظ إعدادات Telegram المشفرة للمجموعة. صلاحية الأزرار لجميع مشرفي المجموعة.'});
+  }catch(e){
+    console.error('Telegram configuration save failed:',{code:e.code||'UNKNOWN',message:e.message});
+    const mapped=telegramConfigDatabaseError(e.code);
+    return json(res,{error:mapped.message,code:e.code||'TELEGRAM_SAVE_FAILED'},mapped.status);
+  }
+});
+app.post('/api/admin/telegram/test-connection',adminAuth,async(_req,res,next)=>{try{const me=await telegramCall('getMe');json(res,{ok:true,botName:me.username,firstName:me.first_name});}catch(e){json(res,{ok:false,error:e.message},400);}});
+app.post('/api/admin/telegram/test-message',adminAuth,async(_req,res,next)=>{try{const c=await getTelegramConfig();if(!c.bot_token_enc)throw new Error('احفظ Bot Token من إعدادات Telegram أولاً.');if(!c.group_chat_id)throw new Error('احفظ Group Chat ID الرقمي للمجموعة أولاً.');if(!c.token)throw new Error('تعذر قراءة Bot Token؛ تحقق من APP_ENCRYPTION_KEY ولا تغيّره بعد حفظ التوكن.');const me=await telegramCall('getMe');const sent=[];try{await telegramCall('sendMessage',{chat_id:c.group_chat_id,text:`✅ رسالة اختبار من ${me.first_name}\nربط مجموعة SACI ACCESSOIRES مع Telegram يعمل.`});sent.push({id:c.group_chat_id,ok:true});}catch(e){sent.push({id:c.group_chat_id,ok:false,error:e.message});}json(res,{ok:sent.some(x=>x.ok),sent});}catch(e){json(res,{ok:false,error:e.message},400);}});
+app.post('/api/admin/telegram/webhook',adminAuth,async(req,res,next)=>{try{const base=String(process.env.PUBLIC_BASE_URL||'');if(!base.startsWith('https://'))return json(res,{error:'يجب نشر الموقع على HTTPS أولاً؛ لا يمكن تفعيل Webhook على localhost'},400);if(!process.env.TELEGRAM_WEBHOOK_SECRET)return json(res,{error:'TELEGRAM_WEBHOOK_SECRET غير مضبوط'},400);const c=await getTelegramConfig();const url=`${base.replace(/\/$/,'')}/api/telegram/webhook`;await telegramCall('setWebhook',{url,secret_token:process.env.TELEGRAM_WEBHOOK_SECRET,allowed_updates:['callback_query']});process.env.TELEGRAM_UPDATE_MODE='webhook';json(res,{ok:true,url});}catch(e){json(res,{error:e.message},400);}});
+app.post('/api/admin/telegram/local-polling',adminAuth,async(_req,res)=>{try{const c=await getTelegramConfig();if(!c.token)return json(res,{error:'احفظ Bot Token أولاً.'},400);await telegramCall('deleteWebhook',{drop_pending_updates:false});process.env.TELEGRAM_UPDATE_MODE='polling';telegramPollingStop=false;void startLocalTelegramPolling();json(res,{ok:true,message:'تم تحويل البوت إلى الاستقبال المحلي. سيتم تحديث الطلبات من Telegram إلى قاعدة البيانات.'});}catch(e){json(res,{error:e.message},400);}});
+app.get('/api/admin/telegram/logs',adminAuth,async(_req,res,next)=>{try{const r=await pool.query('SELECT id,order_id,recipient,event,status,details,created_at FROM notification_logs ORDER BY created_at DESC LIMIT 100');json(res,r.rows);}catch(e){next(e);}});
+
+app.post('/api/telegram/webhook',async(req,res)=>{
+  if(!process.env.TELEGRAM_WEBHOOK_SECRET || req.headers['x-telegram-bot-api-secret-token']!==process.env.TELEGRAM_WEBHOOK_SECRET)return res.sendStatus(401);
+  const q=req.body?.callback_query;
+  if(!q)return res.sendStatus(200);
+  try {
+    await processTelegramCallbackQuery(q);
+    return res.sendStatus(200);
+  } catch(error) {
+    // A 5xx response makes Telegram retry transient database failures instead of losing the action.
+    console.error('Telegram webhook processing failed:',error.message);
+    return res.sendStatus(500);
+  }
+});
+
+app.get('/api/admin/settings',adminAuth,async(_req,res,next)=>{try{const r=await pool.query('SELECT key,value FROM store_settings');json(res,Object.fromEntries(r.rows.map(x=>[x.key,x.value])));}catch(e){next(e);}});
+app.put('/api/admin/settings',adminAuth,async(req,res,next)=>{try{
+  const keys=['hero_title','hero_subtitle','announcement_messages','hero_slides','store_name','store_description','store_logo','logo_shape', ...SOCIAL_PLATFORMS.map(x=>`social_${x}`)];
+  for(const key of keys){
+    if(!Object.hasOwn(req.body||{},key)) continue;
+    let val=req.body[key];
+    if(key==='announcement_messages'&&(!Array.isArray(val)||val.length>8))return json(res,{error:'رسائل الشريط لا تتجاوز 8 رسائل'},400);
+    if(key==='hero_slides'&&(!Array.isArray(val)||val.length>8))return json(res,{error:'شرائح الواجهة لا تتجاوز 8'},400);
+    if(key==='store_logo'&&val&&!/^\/api\/media\/\d+$/.test(String(val)))return json(res,{error:'رابط الشعار غير صالح'},400);
+    if(key==='logo_shape'&&!['circle','original'].includes(String(val)))return json(res,{error:'شكل الشعار غير صالح'},400);
+    if(key.startsWith('social_')){
+      const platform=key.slice(7);
+      const normalized=normalizeSocialLink(platform,val);
+      if(!normalized.ok) return json(res,{error:normalized.error},400);
+      val=normalized.value;
+    }
+    await pool.query('INSERT INTO store_settings(key,value,updated_at) VALUES($1,$2::jsonb,NOW()) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=NOW()',[key,JSON.stringify(val)]);
+  }
+  json(res,{ok:true});
+}catch(e){next(e);}});
+
+app.use((err,_req,res,_next)=>{console.error('Unhandled request error:',err);if(res.headersSent)return;json(res,{error:'حدث خطأ غير متوقع في الخادم'},500);});
+export default app;
+export { app };
+
+// Vercel invokes this Express application as a serverless function.
+// Long polling is intentionally disabled there; Telegram callbacks must use the HTTPS webhook.
+if (!process.env.VERCEL) {
+  const port=Number(process.env.PORT||3000);
+  app.listen(port,'0.0.0.0',()=>{ console.log(`SACI ACCESSOIRES V3.1.4 listening on ${port}`); void startLocalTelegramPolling(); });
+}
