@@ -1,4 +1,6 @@
 import 'dotenv/config';
+
+import { waitUntil } from '@vercel/functions';
 import express from 'express';
 import helmet from 'helmet';
 import { rateLimit } from 'express-rate-limit';
@@ -85,7 +87,7 @@ async function getTelegramConfig({ decryptToken = true } = {}) {
   const token = decryptToken && row.bot_token_enc ? decryptSecret(row.bot_token_enc) : null;
   return { ...row, token };
 }
-async function telegramCall(method, payload={}, timeoutMs=12000) {
+async function telegramCall(method, payload={}, timeoutMs=20000) {
   const config = await getTelegramConfig();
   if (!config.token) throw new Error('أدخل Bot Token أولاً من إعدادات Telegram.');
   const response = await fetch(`https://api.telegram.org/bot${config.token}/${method}`, {
@@ -118,8 +120,8 @@ async function notifyOrder(order) {
   ]];
   for (const recipient of recipients) {
     try {
-      await telegramCall('sendMessage', { chat_id: recipient, text: msg, parse_mode: 'HTML', reply_markup: { inline_keyboard: keyboard } });
-      await logNotification(order.id, recipient, 'new_order', 'sent');
+      const sent = await telegramCall('sendMessage', { chat_id: recipient, text: msg, parse_mode: 'HTML', reply_markup: { inline_keyboard: keyboard } });
+      await logNotification(order.id, recipient, 'new_order', 'sent', 'message_id=' + sent.message_id + '; chat_id=' + (sent.chat?.id ?? recipient));
     } catch (err) { await logNotification(order.id, recipient, 'new_order', 'failed', err.message); }
   }
 }
@@ -374,7 +376,12 @@ app.post('/api/orders', async (req,res,next)=>{
       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13) RETURNING *`,
       [orderNo,customerName.trim().slice(0,120),cleanPhone,wilayaCode,location.rows[0].name_ar,communeName.trim(),String(address).slice(0,500),deliveryType,subtotal,shipping,subtotal+shipping,JSON.stringify(itemSnapshots),String(notes).slice(0,500)]);
     await client.query('COMMIT');
-    notifyOrder(saved.rows[0]).catch(e=>console.error('Telegram notification failure:',e.message));
+    const telegramTask = notifyOrder(saved.rows[0]).catch(async e => {
+      console.error('Telegram notification failure:', e.message);
+      await logNotification(saved.rows[0].id, 'telegram-config', 'new_order', 'failed', e.message).catch(() => {});
+    });
+    if (process.env.VERCEL) waitUntil(telegramTask);
+    else await telegramTask;
     json(res,{ok:true,orderNo,subtotal,shipping,total:subtotal+shipping},201);
   } catch(e) {
     await client.query('ROLLBACK').catch(()=>{});

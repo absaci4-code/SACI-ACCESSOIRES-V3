@@ -2,7 +2,7 @@ const $=(s,root=document)=>root.querySelector(s), $$=(s,root=document)=>[...root
 const admin={csrf:'',email:'',products:[],orders:[],wilayas:[],rates:[],colors:[],existingImages:[],newFiles:[],offers:[],editingId:null,activePage:'overview',ordersLoading:false};
 const money=n=>`${Number(n||0).toLocaleString('ar-DZ')} دج`;
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-async function api(url,opts={}){const headers={...(opts.headers||{})};if(opts.body&&!(opts.body instanceof FormData))headers['content-type']='application/json';if(!['GET','HEAD'].includes((opts.method||'GET').toUpperCase()))headers['x-csrf-token']=admin.csrf;const r=await fetch(url,{...opts,headers});const data=await r.json().catch(()=>({}));if(r.status===401&&url!=='/api/admin/login'){showLogin();throw new Error('انتهت الجلسة، سجل الدخول مجدداً')}if(!r.ok)throw new Error(data.error||'حدث خطأ');return data}
+async function api(url,opts={}){const headers={...(opts.headers||{})};if(opts.body&&!(opts.body instanceof FormData))headers['content-type']='application/json';if(!['GET','HEAD'].includes((opts.method||'GET').toUpperCase()))headers['x-csrf-token']=admin.csrf;let r;try{r=await fetch(url,{...opts,credentials:'same-origin',headers})}catch(err){console.error('[Admin API network error]',url,err);throw new Error('Network request failed: '+url)}const data=await r.json().catch(()=>({}));if(r.status===401&&url!=='/api/admin/login'){showLogin();throw new Error('Session expired. Please sign in again.')}if(!r.ok){console.error('[Admin API error]',r.status,url,data);throw new Error((data.error||'Request failed')+' (HTTP '+r.status+' - '+url+')')}return data}
 function toast(s){const el=$('#adminToast');el.textContent=s;el.classList.add('show');clearTimeout(toast.timer);toast.timer=setTimeout(()=>el.classList.remove('show'),2700)}
 function message(id,s,ok=false){const el=$(id);if(el){el.textContent=s;el.className=`form-message ${ok?'success':''}`}}
 function showLogin(){admin.csrf='';$('#loginScreen').style.display='grid';$('#adminApp').hidden=true}
@@ -82,3 +82,6 @@ setInterval(()=>{
 }, 8000);
 
 renderPalette();checkSession();
+
+window.addEventListener('error', e => console.error('[Admin JS error]', e.message, e.filename, e.lineno));
+window.addEventListener('unhandledrejection', e => console.error('[Admin promise error]', e.reason));
