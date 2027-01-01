@@ -23,7 +23,7 @@ test('server-side inventory enforcement remains active when orders are created',
   assert.match(server, /UPDATE products SET stock=stock-\$1[\s\S]{0,180}stock >= \$1 RETURNING stock/);
 });
 
-test('storefront assets use the 3.3.1 cache version', () => {
-  assert.match(html, /styles\.css\?v=3\.3\.1/);
-  assert.match(html, /app\.js\?v=3\.3\.1/);
+test('storefront assets use the 3.3.2 cache version', () => {
+  assert.match(html, /styles\.css\?v=3\.3\.2/);
+  assert.match(html, /app\.js\?v=3\.3\.2/);
 });

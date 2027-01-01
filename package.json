@@ -1,9 +1,9 @@
 {
   "name": "saci-accessoires-v3",
-  "version": "3.3.1",
+  "version": "3.3.2",
   "private": true,
   "type": "module",
-  "description": "SACI ACCESSOIRES V3.3.1 — guided landing page builder and dynamic dependent product options and Telegram diagnostics.",
+  "description": "SACI ACCESSOIRES V3.3.2 — one-action landing pages, automatic product offers and optional guided phone/model compatibility.",
   "engines": {
     "node": ">=20.11"
   },

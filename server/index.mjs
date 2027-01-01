@@ -19,7 +19,7 @@ import { validateReviewInput } from './reviews.mjs';
 import { normalizeAlgerianPhone } from './phone.mjs';
 import { normalizeSocialLink, SOCIAL_PLATFORMS } from './social-links.mjs';
 import { parseTelegramOrderAction, applyTelegramOrderAction } from './telegram-order-actions.mjs';
-import { landingSlug, renderLandingPageHtml } from './landing-pages.mjs';
+import { landingSlug, renderLandingPageHtml, normalizeLandingImages } from './landing-pages.mjs';
 import { normalizeOptionGroups, cleanProductOptions } from './product-options.mjs';
 
 const app = express();
@@ -308,7 +308,7 @@ async function startLocalTelegramPolling() {
 }
 
 app.get('/api/health', async (_req, res) => {
-  try { await pool.query('SELECT 1'); json(res, { ok: true, database: 'connected', appVersion: '3.3.1' }); }
+  try { await pool.query('SELECT 1'); json(res, { ok: true, database: 'connected', appVersion: '3.3.2' }); }
   catch { json(res, { ok: false, database: 'unavailable' }, 503); }
 });
 
@@ -671,7 +671,7 @@ function cleanLandingDesign(body={}) {
   const source=body.design&&typeof body.design==='object'?body.design:body;
   const template=['premium','editorial','minimal'].includes(String(source.template))?String(source.template):'premium';
   const accent=/^#[0-9a-f]{6}$/i.test(String(source.accent||''))?String(source.accent):'#c9a44c';
-  const images=Array.isArray(source.images)?source.images.filter(x=>typeof x==='string'&&(/^\/api\/media\/\d+$/.test(x)||/^https:\/\//i.test(x))).slice(0,8):[];
+  const images=normalizeLandingImages(source.images);
   return {template,accent,images};
 }
 
@@ -688,7 +688,15 @@ async function buildLandingRecord(body, existingId=null) {
   const highlights=Array.isArray(b.highlights)?b.highlights.map(x=>String(x).trim().slice(0,160)).filter(Boolean).slice(0,12):[];
   const design=cleanLandingDesign(b);
   const validProductImages=Array.isArray(product.images)?product.images:[];
-  design.images=design.images.filter(x=>validProductImages.includes(x));
+  const requestedMediaIds=[...new Set(design.images.filter(x=>/^\/api\/media\/\d+$/.test(x)).map(x=>Number(x.split('/').pop())))];
+  let validExtraImages=[];
+  if(requestedMediaIds.length){
+    const mediaRows=await pool.query('SELECT id FROM media WHERE id = ANY($1::bigint[])',[requestedMediaIds]);
+    const validIds=new Set(mediaRows.rows.map(row=>String(row.id)));
+    validExtraImages=requestedMediaIds.filter(id=>validIds.has(String(id))).map(id=>`/api/media/${id}`);
+  }
+  const allowedLandingImages=new Set([...validProductImages,...validExtraImages]);
+  design.images=design.images.filter(x=>allowedLandingImages.has(x)).slice(0,16);
   if(!design.images.length)design.images=validProductImages.slice(0,8);
   const ctaText=String(b.ctaText||'اطلب الآن').trim().slice(0,80)||'اطلب الآن';
   let slug=String(b.slug||'').trim().toLowerCase();
@@ -771,5 +779,5 @@ export { app };
 // Long polling is intentionally disabled there; Telegram callbacks must use the HTTPS webhook.
 if (!process.env.VERCEL) {
   const port=Number(process.env.PORT||3000);
-  app.listen(port,'0.0.0.0',()=>{ console.log(`SACI ACCESSOIRES V3.3.1 listening on ${port}`); void startLocalTelegramPolling(); });
+  app.listen(port,'0.0.0.0',()=>{ console.log(`SACI ACCESSOIRES V3.3.2 listening on ${port}`); void startLocalTelegramPolling(); });
 }

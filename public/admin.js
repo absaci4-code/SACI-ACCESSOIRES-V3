@@ -1,5 +1,5 @@
 const $=(s,root=document)=>root.querySelector(s), $$=(s,root=document)=>[...root.querySelectorAll(s)];
-const admin={csrf:'',email:'',products:[],orders:[],wilayas:[],rates:[],colors:[],existingImages:[],newFiles:[],offers:[],editingId:null,activePage:'overview',ordersLoading:false,landingProducts:[],landingPages:[],landingEditingId:null,landingProductImages:[],optionGroups:[],phoneModelsByBrand:{},activePhoneBrand:''};
+const admin={csrf:'',email:'',products:[],orders:[],wilayas:[],rates:[],colors:[],existingImages:[],newFiles:[],offers:[],editingId:null,activePage:'overview',ordersLoading:false,landingProducts:[],landingPages:[],landingEditingId:null,landingProductImages:[],landingSavedExtraImages:[],landingExtraFiles:[],landingImageEntries:[],optionGroups:[],phoneModelsByBrand:{},phoneEnabledBrands:[],activePhoneBrand:''};
 const money=n=>`${Number(n||0).toLocaleString('ar-DZ')} دج`;
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function api(url,opts={}){const headers={...(opts.headers||{})};if(opts.body&&!(opts.body instanceof FormData))headers['content-type']='application/json';if(!['GET','HEAD'].includes((opts.method||'GET').toUpperCase()))headers['x-csrf-token']=admin.csrf;let r;try{r=await fetch(url,{...opts,credentials:'same-origin',headers})}catch(err){console.error('[Admin API network error]',url,err);throw new Error('Network request failed: '+url)}const data=await r.json().catch(()=>({}));if(r.status===401&&url!=='/api/admin/login'){showLogin();throw new Error('Session expired. Please sign in again.')}if(!r.ok){console.error('[Admin API error]',r.status,url,data);throw new Error((data.error||'Request failed')+' (HTTP '+r.status+' - '+url+')')}return data}
@@ -39,41 +39,86 @@ function renderOptionGroups(){
 function optionValuesFromText(value){return String(value||'').split(/[\n,،|]+/).map(x=>x.trim()).filter(Boolean).slice(0,50)}
 const PHONE_BRAND_GROUP='نوع الهاتف',PHONE_MODEL_GROUP='موديل الهاتف';
 function phoneCatalog(){return window.SACI_PHONE_CATALOG||{}}
+function renderPhoneBrandList(){
+  const host=$('#phoneBrandList');if(!host)return;
+  const catalog=phoneCatalog();
+  host.innerHTML=Object.entries(catalog).map(([brand,models])=>`<label class="phone-brand-choice"><input type="checkbox" data-phone-brand="${esc(brand)}" ${admin.phoneEnabledBrands.includes(brand)?'checked':''}><span><b>${esc(brand)}</b><small>${models.length} موديل متاح في القائمة</small></span><i>✓</i></label>`).join('');
+  $('#phoneBrandCount').textContent=admin.phoneEnabledBrands.length?`تم اختيار ${admin.phoneEnabledBrands.length} شركة`:'لم تختر شركات بعد.';
+}
 function renderPhoneBrands(){
   const select=$('#phoneBrandSelect');if(!select)return;
-  const brands=Object.keys(phoneCatalog());
+  const brands=admin.phoneEnabledBrands.length?admin.phoneEnabledBrands:Object.keys(phoneCatalog());
   if(!admin.activePhoneBrand||!brands.includes(admin.activePhoneBrand))admin.activePhoneBrand=brands[0]||'';
   select.innerHTML=brands.map(brand=>`<option value="${esc(brand)}">${esc(brand)}</option>`).join('');
-  select.value=admin.activePhoneBrand;
+  select.value=admin.activePhoneBrand;select.disabled=!admin.phoneEnabledBrands.length;
   renderPhoneModelList();
 }
 function renderPhoneModelList(){
   const host=$('#phoneModelList');if(!host)return;
   const brand=admin.activePhoneBrand,query=($('#phoneModelSearch')?.value||'').trim().toLowerCase();
+  if(!brand||!admin.phoneEnabledBrands.includes(brand)){host.innerHTML='<div class="empty-small">اختر شركة من زر «دمج الهواتف» أولاً.</div>';return;}
   const models=phoneCatalog()[brand]||[],selected=admin.phoneModelsByBrand[brand]||[];
   const shown=models.filter(model=>!query||model.toLowerCase().includes(query));
-  host.innerHTML=shown.length?shown.map(model=>`<label class="phone-model-choice"><input type="checkbox" data-phone-model="${esc(model)}" ${selected.includes(model)?'checked':''}><span>${esc(model)}</span></label>`).join(''):'<div class="empty-small">لا توجد موديلات مطابقة. يمكنك إضافة موديل يدوياً أسفل القائمة.</div>';
+  host.innerHTML=shown.length?shown.map(model=>`<label class="phone-model-choice"><input type="checkbox" data-phone-model="${esc(model)}" ${selected.includes(model)?'checked':''}><span>${esc(model)}</span></label>`).join(''):'<div class="empty-small">لا توجد موديلات مطابقة. يمكنك إضافة موديل جديد أسفل القائمة.</div>';
   $('#selectVisiblePhoneModels')?.toggleAttribute('disabled',!shown.length);
 }
 function renderSelectedPhoneSummary(){
   const host=$('#phoneSelectedSummary');if(!host)return;
   const chosen=Object.entries(admin.phoneModelsByBrand).flatMap(([brand,models])=>models.map(model=>({brand,model})));
-  host.innerHTML=chosen.length?`<b>الموديلات المختارة (${chosen.length})</b><div class="phone-selected-chips">${chosen.map((item,index)=>`<span class="phone-selected-chip">${esc(item.brand)} · ${esc(item.model)} <button type="button" data-remove-phone-model="${index}" aria-label="إزالة">×</button></span>`).join('')}</div>`:'<div class="empty-small">لم تختر أي موديل بعد. اختر الشركة ثم ضع علامة على الموديلات المتوفرة لديك.</div>';
+  host.innerHTML=chosen.length?`<b>الموديلات المختارة (${chosen.length})</b><div class="phone-selected-chips">${chosen.map((item,index)=>`<span class="phone-selected-chip">${esc(item.brand)} · ${esc(item.model)} <button type="button" data-remove-phone-model="${index}" aria-label="إزالة">×</button></span>`).join('')}</div>`:'<div class="empty-small">لم تختر أي موديل بعد.</div>';
+  const summary=$('#phoneSetupSummary');if(summary)summary.textContent=admin.phoneEnabledBrands.length?`تم اختيار ${admin.phoneEnabledBrands.length} شركة و${chosen.length} موديل. لن تظهر هذه الاختيارات للزبون إلا بعد حفظ المنتج.`:'هذه الميزة اختيارية. استخدمها فقط إذا كان المنتج مناسباً لهواتف أو موديلات محددة.';
 }
-function resetPhoneSelection(){admin.phoneModelsByBrand={};admin.activePhoneBrand=Object.keys(phoneCatalog())[0]||'';if($('#phoneModelSearch'))$('#phoneModelSearch').value='';renderPhoneBrands();renderSelectedPhoneSummary()}
+function resetPhoneSelection(){
+  admin.phoneModelsByBrand={};admin.phoneEnabledBrands=[];admin.activePhoneBrand=Object.keys(phoneCatalog())[0]||'';
+  if($('#phoneModelSearch'))$('#phoneModelSearch').value='';
+  if($('#phoneBrandStage'))$('#phoneBrandStage').hidden=true;
+  if($('#phoneModelStage'))$('#phoneModelStage').hidden=true;
+  if($('#mergePhoneModelsBtn'))$('#mergePhoneModelsBtn').disabled=true;
+  renderPhoneBrandList();renderPhoneBrands();renderSelectedPhoneSummary();
+}
 function loadPhoneSelectionFromGroups(){
   admin.phoneModelsByBrand={};
   const brandGroup=admin.optionGroups.find(group=>group.name===PHONE_BRAND_GROUP);
   const modelGroup=admin.optionGroups.find(group=>group.name===PHONE_MODEL_GROUP&&group.dependsOn===PHONE_BRAND_GROUP);
   if(brandGroup&&modelGroup){
-    for(const brand of brandGroup.values||[]){
+    admin.phoneEnabledBrands=[...(brandGroup.values||[])];
+    for(const brand of admin.phoneEnabledBrands){
       const models=[...(modelGroup.optionsByParent?.[brand]||[])];
       if(models.length){admin.phoneModelsByBrand[brand]=models;phoneCatalog()[brand]=[...new Set([...(phoneCatalog()[brand]||[]),...models])];}
     }
-    admin.activePhoneBrand=(brandGroup.values||[])[0]||Object.keys(phoneCatalog())[0]||'';
-  } else admin.activePhoneBrand=Object.keys(phoneCatalog())[0]||'';
-  if($('#phoneModelSearch'))$('#phoneModelSearch').value='';renderPhoneBrands();renderSelectedPhoneSummary();
+    admin.activePhoneBrand=admin.phoneEnabledBrands[0]||'';
+    $('#phoneModelStage').hidden=true;$('#phoneBrandStage').hidden=true;
+  } else {admin.phoneEnabledBrands=[];admin.activePhoneBrand=Object.keys(phoneCatalog())[0]||'';}
+  if($('#phoneModelSearch'))$('#phoneModelSearch').value='';
+  $('#mergePhoneModelsBtn').disabled=!admin.phoneEnabledBrands.length;
+  renderPhoneBrandList();renderPhoneBrands();renderSelectedPhoneSummary();
 }
+$('#mergePhonesBtn')?.addEventListener('click',()=>{
+  const stage=$('#phoneBrandStage');stage.hidden=!stage.hidden;
+  if(!stage.hidden){$('#phoneModelStage').hidden=true;renderPhoneBrandList();}
+});
+$('#mergePhoneModelsBtn')?.addEventListener('click',()=>{
+  if(!admin.phoneEnabledBrands.length)return toast('اضغط «دمج الهواتف» واختر شركة واحدة على الأقل أولاً.');
+  const stage=$('#phoneModelStage');stage.hidden=!stage.hidden;
+  if(!stage.hidden){$('#phoneBrandStage').hidden=true;renderPhoneBrands();}
+});
+$('#phoneBrandList')?.addEventListener('change',e=>{
+  const input=e.target.closest('[data-phone-brand]');if(!input)return;
+  const brand=input.dataset.phoneBrand;
+  if(input.checked&&!admin.phoneEnabledBrands.includes(brand))admin.phoneEnabledBrands.push(brand);
+  if(!input.checked){admin.phoneEnabledBrands=admin.phoneEnabledBrands.filter(x=>x!==brand);delete admin.phoneModelsByBrand[brand];}
+  admin.activePhoneBrand=admin.phoneEnabledBrands[0]||'';
+  $('#mergePhoneModelsBtn').disabled=!admin.phoneEnabledBrands.length;
+  renderPhoneBrandList();renderPhoneBrands();renderSelectedPhoneSummary();
+});
+$('#confirmPhoneBrandsBtn')?.addEventListener('click',()=>{
+  if(!admin.phoneEnabledBrands.length)return toast('اختر شركة واحدة على الأقل.');
+  admin.activePhoneBrand=admin.phoneEnabledBrands[0];$('#phoneBrandStage').hidden=true;$('#phoneModelStage').hidden=false;renderPhoneBrands();toast('تم حفظ الشركات مؤقتاً. اختر الموديلات الآن.');
+});
+$('#clearPhoneOptionsBtn')?.addEventListener('click',()=>{
+  admin.optionGroups=admin.optionGroups.filter(g=>g.name!==PHONE_BRAND_GROUP&&g.name!==PHONE_MODEL_GROUP&&g.dependsOn!==PHONE_BRAND_GROUP);
+  resetPhoneSelection();renderOptionGroups();toast('تم إلغاء توافق الهاتف لهذا المنتج.');
+});
 $('#phoneBrandSelect')?.addEventListener('change',e=>{admin.activePhoneBrand=e.target.value;renderPhoneModelList()});
 $('#phoneModelSearch')?.addEventListener('input',renderPhoneModelList);
 $('#phoneModelList')?.addEventListener('change',e=>{
@@ -87,6 +132,7 @@ $('#phoneModelList')?.addEventListener('change',e=>{
 });
 $('#selectVisiblePhoneModels')?.addEventListener('click',()=>{
   const brand=admin.activePhoneBrand,visible=$$('#phoneModelList [data-phone-model]').map(input=>input.dataset.phoneModel);
+  if(!brand)return;
   admin.phoneModelsByBrand[brand] ||= [];
   admin.phoneModelsByBrand[brand]=[...new Set([...admin.phoneModelsByBrand[brand],...visible])];
   renderPhoneModelList();renderSelectedPhoneSummary();
@@ -101,25 +147,28 @@ $('#phoneSelectedSummary')?.addEventListener('click',e=>{
 });
 $('#addCustomPhoneModel')?.addEventListener('click',()=>{
   const model=$('#customPhoneModel').value.trim(),brand=admin.activePhoneBrand;
-  if(!brand||!model)return toast('اختر الشركة واكتب اسم الموديل أولاً.');
+  if(!brand||!admin.phoneEnabledBrands.includes(brand)||!model)return toast('اختر شركة من خطوة «دمج الهواتف» واكتب اسم الموديل.');
   const models=phoneCatalog()[brand]||(phoneCatalog()[brand]=[]);
   const existing=models.find(item=>item.toLowerCase()===model.toLowerCase());
   const finalModel=existing||model;
   if(!existing)models.push(model);
   admin.phoneModelsByBrand[brand] ||= [];
   if(!admin.phoneModelsByBrand[brand].includes(finalModel))admin.phoneModelsByBrand[brand].push(finalModel);
-  $('#customPhoneModel').value='';renderPhoneModelList();renderSelectedPhoneSummary();toast('تمت إضافة الموديل إلى الاختيارات.');
+  $('#customPhoneModel').value='';renderPhoneModelList();renderSelectedPhoneSummary();toast('تمت إضافة الموديل لهذا المنتج.');
 });
 $('#applyPhoneOptions')?.addEventListener('click',()=>{
-  const entries=Object.entries(admin.phoneModelsByBrand).map(([brand,models])=>[brand,[...new Set(models)]]).filter(([,models])=>models.length);
-  if(!entries.length)return toast('اختر شركة واحدة وموديلًا واحداً على الأقل.');
+  const missing=admin.phoneEnabledBrands.filter(brand=>!(admin.phoneModelsByBrand[brand]||[]).length);
+  if(!admin.phoneEnabledBrands.length)return toast('اختر الهواتف أولاً من زر «دمج الهواتف».');
+  if(missing.length)return toast(`اختر موديلًا واحداً على الأقل لهذه الشركات: ${missing.join('، ')}`);
+  const entries=admin.phoneEnabledBrands.map(brand=>[brand,[...new Set(admin.phoneModelsByBrand[brand]||[])]]).filter(([,models])=>models.length);
   const replaced=new Set([PHONE_BRAND_GROUP,PHONE_MODEL_GROUP]);
   admin.optionGroups=admin.optionGroups.filter(group=>!replaced.has(group.name)&&!replaced.has(group.dependsOn));
   admin.optionGroups.push(
     {name:PHONE_BRAND_GROUP,required:true,values:entries.map(([brand])=>brand)},
     {name:PHONE_MODEL_GROUP,required:true,values:[],dependsOn:PHONE_BRAND_GROUP,optionsByParent:Object.fromEntries(entries)}
   );
-  renderOptionGroups();toast(`تم تجهيز ${entries.length} شركات و${entries.reduce((total,[,models])=>total+models.length,0)} موديلات لهذا المنتج.`);
+  renderOptionGroups();renderSelectedPhoneSummary();$('#phoneBrandStage').hidden=true;$('#phoneModelStage').hidden=true;
+  toast(`تم دمج ${entries.length} شركات و${entries.reduce((total,[,models])=>total+models.length,0)} موديل مع هذا المنتج.`);
 });
 $('#addOptionGroup')?.addEventListener('click',()=>{const name=$('#optionGroupName').value.trim(),values=optionValuesFromText($('#optionGroupValues').value);if(!name||!values.length)return toast('أدخل اسم الاختيار وقيمة واحدة على الأقل.');if(admin.optionGroups.some(g=>g.name===name))return toast('اسم الاختيار موجود بالفعل.');admin.optionGroups.push({name,required:$('#optionGroupRequired').checked,values});$('#optionGroupName').value='';$('#optionGroupValues').value='';renderOptionGroups()});
 $('#addDependentOption')?.addEventListener('click',()=>{const name=$('#optionChildName').value.trim(),dependsOn=$('#optionParentGroup').value,mapText=$('#optionChildMap').value;const optionsByParent={};for(const line of mapText.split('\n')){const at=line.indexOf(':');if(at<1)continue;const key=line.slice(0,at).trim(),values=optionValuesFromText(line.slice(at+1));if(key&&values.length)optionsByParent[key]=values;}if(!name||!dependsOn||!Object.keys(optionsByParent).length)return toast('أدخل اسم الموديل والمجموعة الأساسية وقائمة الطرازات لكل قيمة.');if(admin.optionGroups.some(g=>g.name===name))return toast('اسم الاختيار موجود بالفعل.');const parent=admin.optionGroups.find(g=>g.name===dependsOn);const unknown=Object.keys(optionsByParent).filter(k=>!(parent?.values||[]).includes(k));if(unknown.length)return toast(`القيم التالية غير موجودة في ${dependsOn}: ${unknown.join('، ')}`);admin.optionGroups.push({name,required:$('#optionChildRequired').checked,values:[],dependsOn,optionsByParent});$('#optionChildName').value='';$('#optionChildMap').value='';renderOptionGroups()});
@@ -225,32 +274,116 @@ renderPalette();checkSession();
 window.addEventListener('error', e => console.error('[Admin JS error]', e.message, e.filename, e.lineno));
 window.addEventListener('unhandledrejection', e => console.error('[Admin promise error]', e.reason));
 
-// Guided landing-page designer. Product photos, price, offers, colors and options are loaded from the catalog.
+// Guided landing-page designer: product data and gallery are loaded automatically; optional extra media is uploaded only when saved.
 async function loadLandingBuilderList(){
   admin.landingPages=await api('/api/admin/landings');
   const host=$('#landingBuilderList');
   if(host)host.innerHTML=admin.landingPages.length?admin.landingPages.map(l=>`<div class="landing-page-row"><div><b>${esc(l.title)}</b><small>${l.product_title?esc(l.product_title)+' · ':''}/landing/${esc(l.slug)} · ${l.active?'منشورة':'مسودة'}</small></div><div class="landing-row-actions"><a href="/landing/${encodeURIComponent(l.slug)}" target="_blank" rel="noopener">فتح</a><button type="button" data-land-preview="${l.id}">معاينة</button><button type="button" data-land-edit="${l.id}">تعديل</button><button type="button" data-land-toggle="${l.id}" data-active="${l.active?'1':'0'}">${l.active?'إلغاء النشر':'نشر'}</button><button type="button" class="danger" data-land-delete="${l.id}">حذف</button></div></div>`).join(''):'<div class="muted-note">لا توجد صفحات هبوط. ابدأ باختيار منتج أعلاه.</div>';
 }
 function landingCurrentProduct(){return admin.landingProducts.find(p=>String(p.id)===$('#landingProductSelect')?.value)||null}
-function getLandingSelectedImages(){return $$('[data-landing-image]:checked').map(x=>admin.landingProductImages[Number(x.dataset.landingImage)]).filter(Boolean)}
+function clearLandingExtraFiles(){for(const item of admin.landingExtraFiles||[]){try{URL.revokeObjectURL(item.previewUrl)}catch{}}admin.landingExtraFiles=[]}
+function getLandingSelectedImageEntries(){return $$('[data-landing-image]:checked').map(input=>admin.landingImageEntries[Number(input.dataset.landingImage)]).filter(Boolean)}
+function getLandingSelectedImages(){return getLandingSelectedImageEntries().map(entry=>entry.url)}
 function renderLandingLivePreview(){
-  const host=$('#landingLivePreview');if(!host)return;const p=landingCurrentProduct();if(!p){host.innerHTML='<div class="landing-preview-placeholder">اختر منتجاً لبدء تصميم واجهته</div>';return}
-  const images=getLandingSelectedImages(),headline=$('#landingHeadline').value||p.title,description=$('#landingDescription').value||p.description||'اكتشف المنتج واطلبه بسهولة.',accent=$('#landingAccent').value||'#c9a44c';
-  host.innerHTML=`<div class="landing-mini" style="--mini-accent:${esc(accent)}"><div class="landing-mini-brand">SACI ACCESSOIRES <span>معاينة</span></div>${images[0]?`<img class="landing-mini-image" src="${esc(images[0])}" alt="">`:'<div class="landing-mini-image landing-preview-placeholder">لا توجد صورة</div>'}<div class="landing-mini-copy"><small>${esc(p.category||'منتج مختار')}</small><h2>${esc(headline)}</h2><p>${esc(description)}</p><b>${money(p.price)}</b><button type="button" tabindex="-1">${esc($('#landingCtaText').value||'اطلب الآن')} ←</button></div><div class="landing-mini-thumbs">${images.slice(1).map(url=>`<img src="${esc(url)}" alt="">`).join('')}</div><div class="landing-mini-extras">${(p.colors||[]).length?`الألوان: ${(p.colors||[]).map(c=>esc(c.name)).join(' · ')}`:''}${(p.offers||[]).length?`<br>العروض: ${(p.offers||[]).map(o=>esc(o.label||o.type)).join(' · ')}`:''}${(p.option_groups||[]).length?`<br>الخيارات: ${(p.option_groups||[]).map(o=>esc(o.name)).join(' · ')}`:''}</div></div>`;
+  const host=$('#landingLivePreview');if(!host)return;const p=landingCurrentProduct();if(!p){host.innerHTML='<div class="landing-preview-placeholder">اختر المنتج الذي تريد إنشاء صفحة هبوط له</div>';return}
+  const entries=getLandingSelectedImageEntries(),images=entries.map(x=>x.url),headline=$('#landingHeadline').value||p.title,description=$('#landingDescription').value||p.description||'اكتشف المنتج واطلبه بسهولة.',accent=$('#landingAccent').value||'#c9a44c';
+  const offerIcons={quantity:'🏷️',buy_get:'🎁',free_shipping:'🚚'};
+  const offers=(p.offers||[]).map(o=>`<span class="landing-mini-offer">${offerIcons[o.type]||'✦'} ${esc(o.label||o.type)}</span>`).join('');
+  host.innerHTML=`<div class="landing-mini" style="--mini-accent:${esc(accent)}"><div class="landing-mini-brand">SACI ACCESSOIRES <span>معاينة مباشرة</span></div>${images[0]?`<img class="landing-mini-image" src="${esc(images[0])}" alt="">`:'<div class="landing-mini-image landing-preview-placeholder">اختر صورة للمنتج</div>'}<div class="landing-mini-copy"><small>${esc(p.category||'منتج مختار')}</small><h2>${esc(headline)}</h2><p>${esc(description)}</p><b>${money(p.price)}</b></div><div class="landing-mini-thumbs">${images.slice(1,5).map(url=>`<img src="${esc(url)}" alt="">`).join('')}</div><div class="landing-mini-offers">${offers||'<span>السعر العادي</span>'}</div><div class="landing-mini-single-cta">زر طلب واحد ثابت أسفل صفحة الزبون</div><div class="landing-mini-extras">${(p.colors||[]).length?`🎨 الألوان: ${(p.colors||[]).map(c=>esc(c.name)).join(' · ')}`:''}${(p.option_groups||[]).length?`<br>⚙️ الاختيارات: ${(p.option_groups||[]).map(o=>esc(o.name)).join(' · ')}`:''}</div></div>`;
 }
-function renderLandingAutoData(){const p=landingCurrentProduct(),host=$('#landingAutoData');if(!host)return;if(!p){host.textContent='السعر والألوان والعروض وخيارات المنتج سيتم عرضها تلقائياً.';return}host.innerHTML=`<b>${esc(p.title)}</b><span>${money(p.price)}</span><small>${(p.images||[]).length} صور · ${(p.colors||[]).length} ألوان · ${(p.offers||[]).length} عروض · ${(p.option_groups||[]).length} مجموعات خيارات</small>`}
-function renderLandingImageChooser(selected=[]){const p=landingCurrentProduct(),host=$('#landingImageChooser');if(!p||!host)return;const images=Array.isArray(p.images)?p.images:[];admin.landingProductImages=images;host.innerHTML=images.length?images.map((url,i)=>`<label class="landing-image-choice"><input type="checkbox" data-landing-image="${i}" ${selected.includes(url)||(!selected.length)?'checked':''}><img src="${esc(url)}" alt="صورة ${i+1}"><small>صورة ${i+1}</small></label>`).join(''):'<div class="empty-small">لا توجد صور محفوظة لهذا المنتج. أضف الصور من قسم المنتجات.</div>';renderLandingLivePreview()}
-function fillLandingProductDefaults(){const p=landingCurrentProduct();if(!p)return;$('#landingHeadline').value=p.title;$('#landingDescription').value=p.description||'';renderLandingImageChooser([]);renderLandingAutoData();renderLandingLivePreview()}
-function newLandingPage(){admin.landingEditingId=null;$('#landingEditId').value='';$('#landingEditorTitle').textContent='إنشاء واجهة جديدة';$('#landingHeadline').value='';$('#landingDescription').value='';$('#landingHighlights').value='';$('#landingTemplate').value='premium';$('#landingAccent').value='#c9a44c';$('#landingCtaText').value='اطلب الآن';$('#landingBuilderMessage').textContent='';if($('#landingProductSelect').options.length>1&& !$('#landingProductSelect').value)$('#landingProductSelect').selectedIndex=1;fillLandingProductDefaults()}
+function renderLandingAutoData(){
+  const p=landingCurrentProduct(),host=$('#landingAutoData');if(!host)return;
+  if(!p){host.textContent='اختر المنتج أولاً؛ ستُدرج الصور والسعر والألوان والعروض والموديلات تلقائياً.';return}
+  host.innerHTML=`<b>${esc(p.title)}</b><span>${money(p.price)}</span><small>سيتم جلب ${(p.images||[]).length} صور · ${(p.colors||[]).length} ألوان · ${(p.offers||[]).length} عروض · ${(p.option_groups||[]).length} خيارات تلقائياً.</small>`;
+}
+function renderLandingImageChooser(selected=null){
+  const p=landingCurrentProduct(),host=$('#landingImageChooser');if(!host)return;
+  const productImages=Array.isArray(p?.images)?p.images:[];
+  admin.landingProductImages=productImages;
+  const savedExtras=(admin.landingSavedExtraImages||[]).filter(url=>!productImages.includes(url));
+  const entries=[...productImages.map(url=>({url,kind:'product'})),...savedExtras.map(url=>({url,kind:'extra'})),...(admin.landingExtraFiles||[]).map(item=>({url:item.previewUrl,kind:'new',file:item.file}))].slice(0,16);
+  admin.landingImageEntries=entries;
+  const selectedSet=selected===null?new Set([...productImages,...savedExtras]):new Set(selected||[]);
+  host.innerHTML=entries.length?entries.map((entry,i)=>`<label class="landing-image-choice ${entry.kind==='new'?'is-new':''}"><input type="checkbox" data-landing-image="${i}" ${entry.kind==='new'||selectedSet.has(entry.url)?'checked':''}><img src="${esc(entry.url)}" alt="صورة ${i+1}"><small>${entry.kind==='product'?'من صور المنتج':entry.kind==='extra'?'صورة إضافية محفوظة':'صورة جديدة'} ${i+1}</small></label>`).join(''):'<div class="empty-small">لا توجد صور محفوظة. أضف صوراً من زر «إضافة صور أخرى».</div>';
+  renderLandingLivePreview();
+}
+function fillLandingProductDefaults(){
+  const p=landingCurrentProduct();if(!p){renderLandingImageChooser([]);renderLandingAutoData();renderLandingLivePreview();return}
+  clearLandingExtraFiles();admin.landingSavedExtraImages=[];
+  $('#landingHeadline').value=p.title;$('#landingDescription').value=p.description||'';
+  renderLandingImageChooser(null);renderLandingAutoData();renderLandingLivePreview();
+}
+function newLandingPage(){
+  admin.landingEditingId=null;$('#landingEditId').value='';$('#landingEditorTitle').textContent='إنشاء واجهة جديدة';
+  $('#landingHeadline').value='';$('#landingDescription').value='';$('#landingHighlights').value='';$('#landingTemplate').value='premium';$('#landingAccent').value='#c9a44c';$('#landingCtaText').value='اطلب الآن';$('#landingBuilderMessage').textContent='';
+  clearLandingExtraFiles();admin.landingSavedExtraImages=[];
+  if($('#landingProductSelect').options.length>1&&!$('#landingProductSelect').value)$('#landingProductSelect').selectedIndex=1;
+  fillLandingProductDefaults();
+}
 async function loadLandingDesigner(){try{const products=await api('/api/admin/products');admin.landingProducts=products.filter(p=>p.active);await loadLandingBuilderList();$('#landingProductSelect').innerHTML='<option value="">اختر المنتج</option>'+admin.landingProducts.map(p=>`<option value="${p.id}">${esc(p.title)} · ${money(p.price)}</option>`).join('');newLandingPage()}catch(e){toast(e.message)}}
-function landingPayload(active){const p=landingCurrentProduct();if(!p)throw new Error('اختر منتجاً من القائمة أولاً.');return {productId:p.id,title:p.title,headline:$('#landingHeadline').value.trim()||p.title,description:$('#landingDescription').value.trim()||p.description||'',highlights:$('#landingHighlights').value.split('\n').map(x=>x.trim()).filter(Boolean),ctaText:$('#landingCtaText').value.trim()||'اطلب الآن',active,design:{template:$('#landingTemplate').value,accent:$('#landingAccent').value,images:getLandingSelectedImages()}}}
-async function saveLandingBuilder(active,openPreview=false){const popup=openPreview?window.open('about:blank','_blank'):null;try{const body=landingPayload(active),id=admin.landingEditingId;const saved=await api(id?`/api/admin/landing-builder/${id}`:'/api/admin/landing-builder',{method:id?'PUT':'POST',body:JSON.stringify(body)});admin.landingEditingId=saved.id;$('#landingEditId').value=saved.id;$('#landingEditorTitle').textContent=`تعديل: ${saved.title}`;message('#landingBuilderMessage',active?`تم نشر الصفحة: /landing/${saved.slug}`:'تم حفظ الصفحة كمسودة.',true);toast(active?'تم نشر واجهة الهبوط':'تم حفظ المسودة');await loadLandingBuilderList();if(openPreview){if(popup)popup.location.href=`/admin/landing-preview/${saved.id}`;else window.location.href=`/admin/landing-preview/${saved.id}`}return saved}catch(e){if(popup)popup.close();message('#landingBuilderMessage',e.message);toast(e.message);return null}}
-async function editLandingBuilder(id){try{if(!admin.landingPages.length)await loadLandingBuilderList();const l=admin.landingPages.find(x=>String(x.id)===String(id));if(!l)throw new Error('صفحة الهبوط غير موجودة.');if(!admin.landingProducts.length)admin.landingProducts=(await api('/api/admin/products')).filter(p=>p.active);$('#landingProductSelect').value=String(l.product_id||'');admin.landingEditingId=l.id;$('#landingEditId').value=l.id;$('#landingEditorTitle').textContent=`تعديل: ${l.title}`;$('#landingHeadline').value=l.headline||'';$('#landingDescription').value=l.description||'';$('#landingHighlights').value=(l.highlights||[]).join('\n');$('#landingCtaText').value=l.cta_text||'اطلب الآن';$('#landingTemplate').value=l.design?.template||'premium';$('#landingAccent').value=l.design?.accent||'#c9a44c';if(!landingCurrentProduct())throw new Error('المنتج المرتبط غير موجود أو غير نشط.');renderLandingImageChooser(l.design?.images||[]);renderLandingAutoData();renderLandingLivePreview();$('#page-landing-designer').scrollIntoView({behavior:'smooth',block:'start'})}catch(e){toast(e.message)}}
+async function uploadLandingExtraImages(){
+  const checked=getLandingSelectedImageEntries(),local=checked.filter(entry=>entry.kind==='new');
+  if(!local.length)return;
+  const fd=new FormData();local.forEach(entry=>fd.append('images',entry.file));
+  const uploaded=await api('/api/admin/media',{method:'POST',body:fd});
+  let cursor=0;
+  for(const entry of checked){if(entry.kind!=='new')continue;const saved=uploaded.images[cursor++];entry.url=saved.url;entry.kind='extra';}
+  admin.landingSavedExtraImages=[...new Set([...admin.landingSavedExtraImages,...local.map((entry)=>entry.url)])];
+  for(const item of admin.landingExtraFiles){try{URL.revokeObjectURL(item.previewUrl)}catch{}}
+  admin.landingExtraFiles=[];
+  renderLandingImageChooser(getLandingSelectedImages());
+}
+function landingPayload(active){const p=landingCurrentProduct();if(!p)throw new Error('اختر المنتج الذي تريد إنشاء صفحة هبوط له.');return {productId:p.id,title:p.title,headline:$('#landingHeadline').value.trim()||p.title,description:$('#landingDescription').value.trim()||p.description||'',highlights:$('#landingHighlights').value.split('\n').map(x=>x.trim()).filter(Boolean),ctaText:$('#landingCtaText').value.trim()||'اطلب الآن',active,design:{template:$('#landingTemplate').value,accent:$('#landingAccent').value,images:getLandingSelectedImages()}}}
+async function saveLandingBuilder(active,openPreview=false){
+  const popup=openPreview?window.open('about:blank','_blank'):null;
+  try{
+    await uploadLandingExtraImages();
+    const body=landingPayload(active),id=admin.landingEditingId;
+    const saved=await api(id?`/api/admin/landing-builder/${id}`:'/api/admin/landing-builder',{method:id?'PUT':'POST',body:JSON.stringify(body)});
+    admin.landingEditingId=saved.id;$('#landingEditId').value=saved.id;$('#landingEditorTitle').textContent=`تعديل: ${saved.title}`;
+    const savedImages=saved.design?.images||body.design.images;admin.landingSavedExtraImages=savedImages.filter(url=>!(landingCurrentProduct()?.images||[]).includes(url));
+    renderLandingImageChooser(savedImages);
+    message('#landingBuilderMessage',active?`تم نشر الصفحة: /landing/${saved.slug}`:'تم حفظ الصفحة كمسودة.',true);toast(active?'تم نشر واجهة الهبوط':'تم حفظ المسودة');await loadLandingBuilderList();
+    if(openPreview){if(popup)popup.location.href=`/admin/landing-preview/${saved.id}`;else window.location.href=`/admin/landing-preview/${saved.id}`}
+    return saved;
+  }catch(e){if(popup)popup.close();message('#landingBuilderMessage',e.message);toast(e.message);return null}
+}
+async function editLandingBuilder(id){
+  try{
+    if(!admin.landingPages.length)await loadLandingBuilderList();
+    const l=admin.landingPages.find(x=>String(x.id)===String(id));if(!l)throw new Error('صفحة الهبوط غير موجودة.');
+    if(!admin.landingProducts.length)admin.landingProducts=(await api('/api/admin/products')).filter(p=>p.active);
+    $('#landingProductSelect').value=String(l.product_id||'');admin.landingEditingId=l.id;$('#landingEditId').value=l.id;$('#landingEditorTitle').textContent=`تعديل: ${l.title}`;
+    $('#landingHeadline').value=l.headline||'';$('#landingDescription').value=l.description||'';$('#landingHighlights').value=(l.highlights||[]).join('\n');$('#landingCtaText').value=l.cta_text||'اطلب الآن';$('#landingTemplate').value=l.design?.template||'premium';$('#landingAccent').value=l.design?.accent||'#c9a44c';
+    if(!landingCurrentProduct())throw new Error('المنتج المرتبط غير موجود أو غير نشط.');
+    clearLandingExtraFiles();const productImages=landingCurrentProduct().images||[];admin.landingSavedExtraImages=(l.design?.images||[]).filter(url=>!productImages.includes(url));
+    renderLandingImageChooser(l.design?.images||productImages);renderLandingAutoData();renderLandingLivePreview();$('#page-landing-designer').scrollIntoView({behavior:'smooth',block:'start'});
+  }catch(e){toast(e.message)}
+}
 $('#landingProductSelect')?.addEventListener('change',()=>{admin.landingEditingId=null;$('#landingEditId').value='';fillLandingProductDefaults()});
-$('#landingTemplate')?.addEventListener('change',renderLandingLivePreview);$('#landingAccent')?.addEventListener('input',renderLandingLivePreview);['#landingHeadline','#landingDescription','#landingCtaText'].forEach(id=>$(id)?.addEventListener('input',renderLandingLivePreview));$('#landingImageChooser')?.addEventListener('change',renderLandingLivePreview);
+$('#landingExtraImages')?.addEventListener('change',e=>{
+  const selected=[...e.target.files];e.target.value='';
+  for(const file of selected){
+    if(!/^image\/(jpeg|png|webp|avif|gif)$/.test(file.type)){toast(`نوع الصورة غير مدعوم: ${file.name}`);continue;}
+    if(file.size>3*1024*1024){toast(`الصورة ${file.name} أكبر من 3MB`);continue;}
+    if(admin.landingExtraFiles.length>=8){toast('يمكنك إضافة 8 صور إضافية كحد أقصى.');break;}
+    if(admin.landingProductImages.length+admin.landingSavedExtraImages.length+admin.landingExtraFiles.length>=16){toast('الحد الأقصى 16 صورة في صفحة الهبوط.');break;}
+    admin.landingExtraFiles.push({file,previewUrl:URL.createObjectURL(file)});
+  }
+  renderLandingImageChooser();
+});
+$('#landingTemplate')?.addEventListener('change',renderLandingLivePreview);$('#landingAccent')?.addEventListener('input',renderLandingLivePreview);['#landingHeadline','#landingDescription','#landingCtaText','#landingHighlights'].forEach(id=>$(id)?.addEventListener('input',renderLandingLivePreview));$('#landingImageChooser')?.addEventListener('change',renderLandingLivePreview);
 $('#newLandingPageBtn')?.addEventListener('click',newLandingPage);$('#refreshLandingPages')?.addEventListener('click',()=>loadLandingBuilderList().catch(e=>toast(e.message)));
 $('#saveLandingDraftBtn')?.addEventListener('click',()=>saveLandingBuilder(false,false));$('#previewLandingBtn')?.addEventListener('click',()=>saveLandingBuilder(false,true));$('#publishLandingBtn')?.addEventListener('click',()=>saveLandingBuilder(true,false));
-document.addEventListener('click',async e=>{const edit=e.target.closest('[data-land-edit]'),preview=e.target.closest('[data-land-preview]'),toggle=e.target.closest('[data-land-toggle]'),del=e.target.closest('[data-land-delete]');try{if(edit){await editLandingBuilder(edit.dataset.landEdit);return}if(preview){const w=window.open(`/admin/landing-preview/${preview.dataset.landPreview}`,'_blank');if(!w)toast('اسمح بالنوافذ المنبثقة لعرض المعاينة.');return}if(toggle){const l=admin.landingPages.find(x=>String(x.id)===toggle.dataset.landToggle);if(!l)return;await api(`/api/admin/landing-builder/${l.id}`,{method:'PUT',body:JSON.stringify({productId:l.product_id,title:l.title,headline:l.headline,description:l.description,highlights:l.highlights||[],ctaText:l.cta_text,active:toggle.dataset.active!=='1',design:l.design||{}})});toast(toggle.dataset.active==='1'?'تم إلغاء نشر الصفحة':'تم نشر الصفحة');await loadLandingBuilderList();return}if(del&&confirm('حذف صفحة الهبوط؟ لن يتم حذف المنتج أو الطلبات.')){await api(`/api/admin/landings/${del.dataset.landDelete}`,{method:'DELETE',body:'{}'});toast('تم حذف صفحة الهبوط');await loadLandingBuilderList()}}catch(err){toast(err.message)}});
+document.addEventListener('click',async e=>{
+  const edit=e.target.closest('[data-land-edit]'),preview=e.target.closest('[data-land-preview]'),toggle=e.target.closest('[data-land-toggle]'),del=e.target.closest('[data-land-delete]');
+  try{
+    if(edit){await editLandingBuilder(edit.dataset.landEdit);return}
+    if(preview){const w=window.open(`/admin/landing-preview/${preview.dataset.landPreview}`,'_blank');if(!w)toast('اسمح بالنوافذ المنبثقة لعرض المعاينة.');return}
+    if(toggle){const l=admin.landingPages.find(x=>String(x.id)===toggle.dataset.landToggle);if(!l)return;await api(`/api/admin/landing-builder/${l.id}`,{method:'PUT',body:JSON.stringify({productId:l.product_id,title:l.title,headline:l.headline,description:l.description,highlights:l.highlights||[],ctaText:l.cta_text,active:toggle.dataset.active!=='1',design:l.design||{}})});toast(toggle.dataset.active==='1'?'تم إلغاء نشر الصفحة':'تم نشر الصفحة');await loadLandingBuilderList();return}
+    if(del&&confirm('حذف صفحة الهبوط؟ لن يتم حذف المنتج أو الطلبات.')){await api(`/api/admin/landings/${del.dataset.landDelete}`,{method:'DELETE',body:'{}'});toast('تم حذف صفحة الهبوط');await loadLandingBuilderList()}
+  }catch(err){toast(err.message)}
+});
 
 async function loadCampaigns(){try{const promos=await api('/api/admin/promos');$('#promoAdminList').innerHTML=promos.map(p=>`<div class="log-row"><span><b>${esc(p.code)}</b><small>${p.discount_type==='percent'?p.discount_value+'%':money(p.discount_value)} · حد أدنى ${money(p.minimum_subtotal)} · ${p.active?'نشط':'متوقف'}</small></span><button class="btn-outline" data-edit-promo="${p.id}">تعديل</button><button class="btn-danger" data-del-promo="${p.id}">حذف</button></div>`).join('')||'<p>لا توجد كوبونات.</p>';await loadLandingBuilderList();$('#landingAdminList').innerHTML=admin.landingPages.map(l=>`<div class="log-row"><span><b>${esc(l.title)}</b><small>/landing/${esc(l.slug)} · ${l.active?'منشورة':'مسودة'}</small></span><button class="btn-outline" data-go="landing-designer">فتح المصمم</button></div>`).join('')||'<p>لا توجد صفحات هبوط بعد.</p>';}catch(e){toast(e.message)}}
 $('#promoAdminForm')?.addEventListener('submit',async e=>{e.preventDefault();const f=new FormData(e.currentTarget),id=f.get('id'),body={code:f.get('code'),discountType:f.get('discountType'),discountValue:Number(f.get('discountValue')),minimumSubtotal:Number(f.get('minimumSubtotal')||0),description:f.get('description'),active:f.has('active')};try{await api(id?`/api/admin/promos/${id}`:'/api/admin/promos',{method:id?'PUT':'POST',body:JSON.stringify(body)});e.currentTarget.reset();toast('تم حفظ الكوبون');await loadCampaigns()}catch(err){toast(err.message)}});
