@@ -296,3 +296,10 @@ body { min-height:100vh; min-height:100svh; }
 
 /* SACI V3.2 promo code field and dynamic product options */
 .promo-code-field{display:grid;gap:7px;margin:14px 0}.promo-code-field input{width:100%;padding:12px;border:1px solid #b9964b;border-radius:10px;background:#fff;color:#222}.modal-info #modalOptionGroups{display:grid;gap:10px;margin:12px 0}.modal-info #modalOptionGroups select{width:100%;padding:10px;border:1px solid #b9964b;border-radius:9px;background:#fff;color:#222}
+
+
+/* SACI V3.3.4 — full product framing and timed image galleries */
+.product-image img{object-fit:contain!important;object-position:center;background:#f7f3eb;padding:8px}
+.modal-gallery>img{object-fit:contain!important;object-position:center}
+.gallery-thumbs img.active{outline:2px solid #b88d43;outline-offset:2px;opacity:1}
+.gallery-thumbs img{opacity:.72;transition:opacity .2s,outline .2s}

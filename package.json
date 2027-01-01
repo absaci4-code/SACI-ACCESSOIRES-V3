@@ -1,9 +1,9 @@
 {
   "name": "saci-accessoires-v3",
-  "version": "3.3.3",
+  "version": "3.3.4",
   "private": true,
   "type": "module",
-  "description": "SACI ACCESSOIRES V3.3.3 — category management, order cleanup, dashboard period stats and permanent product removal.",
+  "description": "SACI ACCESSOIRES V3.3.4 — offer switching fix and timed full product image galleries.",
   "engines": {
     "node": ">=20.11"
   },

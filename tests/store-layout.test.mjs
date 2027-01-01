@@ -28,11 +28,23 @@ test('admin has mobile-specific usability overrides', () => {
 
 test('storefront has an explicit device viewport and cache-busted mobile assets', () => {
   assert.match(html, /name=\"viewport\" content=\"width=device-width/);
-  assert.match(html, /styles\.css\?v=3\.3\.3/);
-  assert.match(html, /app\.js\?v=3\.3\.3/);
+  assert.match(html, /styles\.css\?v=3\.3\.4/);
+  assert.match(html, /app\.js\?v=3\.3\.4/);
   assert.match(html, /<script defer src="\/app\.js/);
   assert.match(appJs, /function getOfferPresentation\(/);
   assert.doesNotMatch(appJs, /^import /m);
+});
+
+test('product images are fully visible and rotate on homepage and in product details', () => {
+  assert.match(css, /\.product-image img\{object-fit:contain!important/);
+  assert.match(css, /\.modal-gallery>img\{object-fit:contain!important/);
+  assert.match(appJs, /homeImageTimer=setInterval\(rotateHomeProductImages,3000\)/);
+  assert.match(appJs, /modalImageTimer=setInterval\(\(\)=>showProductImage\(state\.modalImageIndex\+1\),2000\)/);
+});
+
+test('switching between product offers resets quantity to the selected offer', () => {
+  assert.match(appJs, /state\.qty=1;\$\('#modalQty'\)\.textContent='1'/);
+  assert.match(appJs, /state\.qty=offerSelectionQuantity\(offer\)/);
 });
 
 test('storefront mobile layout clamps page width and prevents horizontal overflow', () => {

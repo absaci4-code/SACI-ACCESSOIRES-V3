@@ -39,3 +39,10 @@ export function getOfferPresentation(product, offer) {
   }
   return { kind: 'unknown', title: 'العرض', detail: '', total: null, featured: false };
 }
+
+export function getOfferSelectionQuantity(offer) {
+  if (!offer) return 1;
+  const raw = offer.type === 'buy_get' ? offer.buyQty : offer.minQty;
+  const quantity = Math.trunc(Number(raw) || 1);
+  return Math.min(99, Math.max(1, quantity));
+}

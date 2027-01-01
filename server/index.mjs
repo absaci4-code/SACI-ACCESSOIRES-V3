@@ -309,7 +309,7 @@ async function startLocalTelegramPolling() {
 }
 
 app.get('/api/health', async (_req, res) => {
-  try { await pool.query('SELECT 1'); json(res, { ok: true, database: 'connected', appVersion: '3.3.3' }); }
+  try { await pool.query('SELECT 1'); json(res, { ok: true, database: 'connected', appVersion: '3.3.4' }); }
   catch { json(res, { ok: false, database: 'unavailable' }, 503); }
 });
 
@@ -909,5 +909,5 @@ export { app };
 // Long polling is intentionally disabled there; Telegram callbacks must use the HTTPS webhook.
 if (!process.env.VERCEL) {
   const port=Number(process.env.PORT||3000);
-  app.listen(port,'0.0.0.0',()=>{ console.log(`SACI ACCESSOIRES V3.3.3 listening on ${port}`); void startLocalTelegramPolling(); });
+  app.listen(port,'0.0.0.0',()=>{ console.log(`SACI ACCESSOIRES V3.3.4 listening on ${port}`); void startLocalTelegramPolling(); });
 }

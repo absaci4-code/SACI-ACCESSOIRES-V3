@@ -1,4 +1,4 @@
-SACI ACCESSOIRES V3.3.3 UPDATE
+SACI ACCESSOIRES V3.3.4 UPDATE
 
 
 Included: guided landing designer, responsive landing templates, automatic product data binding, draft preview/publish flow, dependent product options (brand/model), no-schema-change installation, immediate Telegram callback acknowledgement with group-admin authorization, Telegram token-decryption diagnostics, tests and Arabic installation guide.
@@ -14,3 +14,6 @@ V3.3.2: two-step phone/model merge buttons per product; optional landing-page im
 V3.3.3 adds category controls, safe order cleanup, permanent product removal, period sales metrics, and a side-by-side landing gallery.
 
 Run: npm.cmd run check ; npm.cmd test (no schema migration required).
+
+V3.3.4 fixes offer switching quantity reset, shows full product images, rotates homepage product-card images every 3 seconds and product detail images every 2 seconds.
+No database schema migration is required.
