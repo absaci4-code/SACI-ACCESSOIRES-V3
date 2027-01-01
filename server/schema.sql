@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS products (
   compare_at_price INTEGER,
   stock INTEGER,
   colors JSONB NOT NULL DEFAULT '[]'::jsonb,
+  option_groups JSONB NOT NULL DEFAULT '[]'::jsonb,
   images JSONB NOT NULL DEFAULT '[]'::jsonb,
   offers JSONB NOT NULL DEFAULT '[]'::jsonb,
   featured BOOLEAN NOT NULL DEFAULT FALSE,
@@ -53,6 +54,9 @@ CREATE TABLE IF NOT EXISTS products (
 );
 CREATE INDEX IF NOT EXISTS products_active_idx ON products(active, featured, created_at DESC);
 ALTER TABLE products ADD COLUMN IF NOT EXISTS stock INTEGER;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS option_groups JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS promo_code TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS discount_amount INTEGER NOT NULL DEFAULT 0;
 
 -- Customer reviews are moderated before publication. NULL product_id means a store-level review.
 CREATE TABLE IF NOT EXISTS product_reviews (
@@ -127,3 +131,20 @@ INSERT INTO store_settings(key,value) VALUES
  ('store_name','"SACI ACCESSOIRES"'::jsonb),
  ('store_description','"كل ما يحتاجه هاتفك في مكان واحد"'::jsonb)
 ON CONFLICT (key) DO NOTHING;
+
+
+-- SACI V3.2 commerce extensions: promo codes and landing pages.
+CREATE TABLE IF NOT EXISTS promo_codes (
+ id BIGSERIAL PRIMARY KEY, code TEXT NOT NULL UNIQUE, description TEXT NOT NULL DEFAULT '',
+ discount_type TEXT NOT NULL CHECK (discount_type IN ('percent','fixed')),
+ discount_value INTEGER NOT NULL CHECK (discount_value > 0), minimum_subtotal INTEGER NOT NULL DEFAULT 0 CHECK (minimum_subtotal >= 0),
+ active BOOLEAN NOT NULL DEFAULT TRUE, starts_at TIMESTAMPTZ, expires_at TIMESTAMPTZ,
+ created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS landing_pages (
+ id BIGSERIAL PRIMARY KEY, slug TEXT NOT NULL UNIQUE, title TEXT NOT NULL, headline TEXT NOT NULL DEFAULT '',
+ description TEXT NOT NULL DEFAULT '', image_url TEXT NOT NULL DEFAULT '', highlights JSONB NOT NULL DEFAULT '[]'::jsonb,
+ product_id BIGINT REFERENCES products(id) ON DELETE SET NULL, cta_text TEXT NOT NULL DEFAULT 'اطلب الآن',
+ active BOOLEAN NOT NULL DEFAULT FALSE, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS landing_pages_active_idx ON landing_pages(active,slug);

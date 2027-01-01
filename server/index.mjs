@@ -7,6 +7,7 @@ import { rateLimit } from 'express-rate-limit';
 import cookieParser from 'cookie-parser';
 import multer from 'multer';
 import crypto from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import bcrypt from 'bcryptjs';
 import { pool } from './db.mjs';
@@ -35,7 +36,30 @@ app.use(helmet({
 }));
 app.use(express.json({ limit: '1mb' }));
 app.use(cookieParser());
-app.use(express.static(fileURLToPath(new URL('../public', import.meta.url))));
+const publicDir = fileURLToPath(new URL('../public', import.meta.url));
+const siteBase = () => String(process.env.PUBLIC_BASE_URL || 'https://saci-accessoires-v3.vercel.app').replace(/\/$/, '');
+app.get('/sitemap.xml', async (_req,res) => {
+  try {
+    const r=await pool.query('SELECT id,updated_at FROM products WHERE active=true ORDER BY updated_at DESC');
+    const landings=await pool.query('SELECT slug,updated_at FROM landing_pages WHERE active=true');
+    const urls=[`${siteBase()}/` ,`${siteBase()}/admin` ,...r.rows.map(p=>`${siteBase()}/product/${p.id}`),...landings.rows.map(l=>`${siteBase()}/landing/${l.slug}`)];
+    const xml='<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'+urls.map((u,i)=>`<url><loc>${u.replace(/&/g,'&amp;')}</loc>${i>1&&r.rows[i-2]?.updated_at?`<lastmod>${new Date(r.rows[i-2].updated_at).toISOString()}</lastmod>`:''}</url>`).join('')+'</urlset>';
+    res.type('application/xml').send(xml);
+  } catch(e) { console.error('Sitemap error:',e.message); res.status(500).type('text').send('Sitemap unavailable'); }
+});
+app.get('/product/:id', async (req,res,next) => {
+  try {
+    const r=await pool.query('SELECT id,title,description,price,images,category FROM products WHERE id=$1 AND active=true',[req.params.id]);
+    if(!r.rowCount)return res.sendStatus(404);
+    const p=r.rows[0], html=readFileSync(new URL('../public/index.html',import.meta.url),'utf8');
+    const title=String(p.title).replace(/[&<>\"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[c]));
+    const description=String(p.description||`اكتشف ${p.title} لدى SACI ACCESSOIRES واطلبه مباشرة.`).replace(/[&<>\"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[c])).slice(0,300);
+    const canonical=`${siteBase()}/product/${p.id}`, image=(p.images||[])[0]||'';
+    const meta=`<title>${title} | SACI ACCESSOIRES</title><meta name="description" content="${description}"><link rel="canonical" href="${canonical}"><meta property="og:type" content="product"><meta property="og:title" content="${title}"><meta property="og:description" content="${description}"><meta property="og:url" content="${canonical}">${image?`<meta property="og:image" content="${siteBase()}${image}">`:''}<meta name="twitter:card" content="summary_large_image"><script type="application/ld+json">${JSON.stringify({'@context':'https://schema.org','@type':'Product',name:p.title,description:p.description||'',category:p.category,image:(p.images||[]).map(x=>`${siteBase()}${x}`),offers:{'@type':'Offer',price:String(p.price),priceCurrency:'DZD',availability:'https://schema.org/InStock',url:canonical}}).replace(/</g,'\\u003c')}</script>`;
+    res.type('html').send(html.replace(/<title>[\s\S]*?<\/title>/i,meta));
+  } catch(e){next(e);}
+});
+app.use(express.static(publicDir));
 app.get('/admin', (_req,res) => {
   if (process.env.VERCEL) return res.redirect(307, '/admin.html');
   return res.sendFile(fileURLToPath(new URL('../public/admin.html', import.meta.url)));
@@ -111,8 +135,8 @@ async function notifyOrder(order) {
   const recipients = [...new Set([config.group_chat_id].filter(Boolean))];
   if (!recipients.length) return;
   const items = typeof order.items === 'string' ? JSON.parse(order.items) : order.items;
-  const lines = items.map(i => `• ${escapeHtml(i.title)} × ${i.quantity}${i.freeQty?` + ${i.freeQty} مجاناً`:''}${i.color ? ` — ${escapeHtml(i.color)}` : ''}: ${money(i.total)}`).join('\n');
-  const msg = `🛍️ <b>طلب جديد ${escapeHtml(order.order_no)}</b>\n\n<b>الزبون:</b> ${escapeHtml(order.customer_name)}\n<b>الهاتف:</b> ${escapeHtml(order.phone)}\n<b>الولاية:</b> ${escapeHtml(order.wilaya_name)}\n<b>البلدية:</b> ${escapeHtml(order.commune_name)}\n<b>التوصيل:</b> ${order.delivery_type === 'home' ? 'للمنزل' : 'للمكتب'}\n\n<b>المنتجات:</b>\n${lines}\n\n<b>قيمة المنتجات:</b> ${money(order.subtotal)}\n<b>التوصيل:</b> ${money(order.shipping_cost)}\n<b>الإجمالي:</b> <b>${money(order.total)}</b>`;
+  const lines = items.map(i => `• ${escapeHtml(i.title)} × ${i.quantity}${i.freeQty?` + ${i.freeQty} مجاناً`:''}${i.color ? ` — ${escapeHtml(i.color)}` : ''}${i.options&&Object.keys(i.options).length?` — ${escapeHtml(Object.entries(i.options).map(([k,v])=>`${k}: ${v}`).join('، '))}`:''}: ${money(i.total)}`).join('\n');
+  const msg = `🛍️ <b>طلب جديد ${escapeHtml(order.order_no)}</b>\n\n<b>الزبون:</b> ${escapeHtml(order.customer_name)}\n<b>الهاتف:</b> ${escapeHtml(order.phone)}\n<b>الولاية:</b> ${escapeHtml(order.wilaya_name)}\n<b>البلدية:</b> ${escapeHtml(order.commune_name)}\n<b>التوصيل:</b> ${order.delivery_type === 'home' ? 'للمنزل' : 'للمكتب'}\n\n<b>المنتجات:</b>\n${lines}\n\n<b>قيمة المنتجات:</b> ${money(order.subtotal)}\n<b>التوصيل:</b> ${money(order.shipping_cost)}\n${Number(order.discount_amount||0)>0?`<b>كود الخصم:</b> ${escapeHtml(order.promo_code||'')} · ${money(order.discount_amount)}\n`:''}<b>الإجمالي:</b> <b>${money(order.total)}</b>`;
   const keyboard = [[
     { text: '✅ تأكيد الطلب', callback_data: callbackFor(order.id,'confirmed') },
     { text: '📵 لم يرد', callback_data: callbackFor(order.id,'no_answer') },
@@ -253,14 +277,14 @@ async function startLocalTelegramPolling() {
 }
 
 app.get('/api/health', async (_req, res) => {
-  try { await pool.query('SELECT 1'); json(res, { ok: true, database: 'connected', appVersion: '3.1.4' }); }
+  try { await pool.query('SELECT 1'); json(res, { ok: true, database: 'connected', appVersion: '3.2.0' }); }
   catch { json(res, { ok: false, database: 'unavailable' }, 503); }
 });
 
 app.get('/api/storefront', async (_req, res, next) => {
   try {
     const [p, settings] = await Promise.all([
-      pool.query('SELECT id,title,description,category,price,compare_at_price,colors,images,offers,featured FROM products WHERE active=true ORDER BY featured DESC,created_at DESC'),
+      pool.query('SELECT id,title,description,category,price,compare_at_price,colors,images,offers,option_groups,featured FROM products WHERE active=true ORDER BY featured DESC,created_at DESC'),
       pool.query("SELECT key,value FROM store_settings WHERE key IN ('hero_title','hero_subtitle','announcement_messages','hero_slides','store_name','store_description','store_logo','logo_shape','social_tiktok','social_instagram','social_facebook','social_whatsapp')")
     ]);
     const mapped = Object.fromEntries(settings.rows.map(r=>[r.key,r.value]));
@@ -269,7 +293,7 @@ app.get('/api/storefront', async (_req, res, next) => {
 });
 app.get('/api/products/:id', async (req, res, next) => {
   try {
-    const r = await pool.query('SELECT id,title,description,category,price,compare_at_price,colors,images,offers FROM products WHERE id=$1 AND active=true', [req.params.id]);
+    const r = await pool.query('SELECT id,title,description,category,price,compare_at_price,colors,images,offers,option_groups FROM products WHERE id=$1 AND active=true', [req.params.id]);
     if (!r.rowCount) return json(res,{error:'المنتج غير موجود'},404);
     json(res,r.rows[0]);
   } catch(e){next(e);}
@@ -354,6 +378,11 @@ app.post('/api/orders', async (req,res,next)=>{
       const calc=calculateItem(p, quantity, offerIndex);
       const color=String(line.color||'').trim();
       const colors=Array.isArray(p.colors)?p.colors:[];
+      const submittedOptions=line.options&&typeof line.options==='object'&&!Array.isArray(line.options)?line.options:{};
+      const optionGroups=Array.isArray(p.option_groups)?p.option_groups:[];
+      const cleanOptions={};
+      for(const group of optionGroups){const value=String(submittedOptions[group.name]||'').trim();if(group.required&&!value)throw Object.assign(new Error(`اختر ${group.name} للمنتج ${p.title}`),{status:400});if(value&&!group.values.includes(value))throw Object.assign(new Error(`الخيار ${group.name} غير صالح`),{status:400});if(value)cleanOptions[group.name]=value;}
+      if(Object.keys(submittedOptions).some(k=>!optionGroups.some(g=>g.name===k)))throw Object.assign(new Error('خيارات منتج غير صالحة'),{status:400});
       if (colors.length && !color) throw Object.assign(new Error(`اختر لون المنتج ${p.title}`), { status: 400 });
       if(color && !colors.some(c=>c.name===color)) throw Object.assign(new Error(`اللون المحدد غير متوفر للمنتج ${p.title}`),{status:400});
       const fulfilledQuantity = calc.quantity + calc.freeQty;
@@ -363,7 +392,7 @@ app.post('/api/orders', async (req,res,next)=>{
         p.stock = stockUpdate.rows[0].stock;
       }
       subtotal+=calc.total; freeShip ||= isFreeShipping([{product:p,quantity:calc.quantity,offerIndex}]);
-      itemSnapshots.push({productId:p.id,title:p.title,quantity:calc.quantity,totalQuantity:fulfilledQuantity,color,unitPrice:calc.unitPrice,total:calc.total,freeQty:calc.freeQty,offerLabel:calc.offer?.label||null,offerIndex:calc.offerIndex,images:p.images||[]});
+      itemSnapshots.push({productId:p.id,title:p.title,quantity:calc.quantity,totalQuantity:fulfilledQuantity,color,options:cleanOptions,unitPrice:calc.unitPrice,total:calc.total,freeQty:calc.freeQty,offerLabel:calc.offer?.label||null,offerIndex:calc.offerIndex,images:p.images||[]});
     }
     const specific=await client.query('SELECT home_price,office_price FROM delivery_rates WHERE wilaya_code=$1 AND commune_name=$2',[wilayaCode,communeName.trim()]);
     const general=await client.query("SELECT home_price,office_price FROM delivery_rates WHERE wilaya_code=$1 AND commune_name=''",[wilayaCode]);
@@ -371,10 +400,18 @@ app.post('/api/orders', async (req,res,next)=>{
     const rateField=deliveryType==='home'?'home_price':'office_price';const shippingValue=(specific.rows[0]?.[rateField] ?? general.rows[0]?.[rateField]);
     if(shippingValue===null||shippingValue===undefined) throw Object.assign(new Error('لم تحدد الإدارة سعر التوصيل لهذه البلدية بعد، تواصل معنا أو اختر بلدية أخرى'),{status:409});
     const shipping=freeShip?0:Number(shippingValue);
+    const promoInput=String(body.promoCode||'').trim().toUpperCase(); let promoCode=null, discountAmount=0;
+    if(promoInput){
+      const pr=await client.query("SELECT * FROM promo_codes WHERE code=$1 AND active=TRUE AND (starts_at IS NULL OR starts_at<=NOW()) AND (expires_at IS NULL OR expires_at>=NOW()) FOR UPDATE",[promoInput]);
+      if(!pr.rowCount)throw Object.assign(new Error('رمز التخفيض غير صالح أو منتهي الصلاحية'),{status:400});
+      const promo=pr.rows[0]; if(subtotal<Number(promo.minimum_subtotal))throw Object.assign(new Error(`الحد الأدنى لاستخدام الرمز هو ${money(promo.minimum_subtotal)}`),{status:400});
+      discountAmount=promo.discount_type==='percent'?Math.floor(subtotal*Math.min(100,Number(promo.discount_value))/100):Math.min(subtotal,Number(promo.discount_value)); promoCode=promo.code;
+    }
+    const finalTotal=Math.max(0,subtotal+shipping-discountAmount);
     const orderNo=`SA-${new Date().getFullYear()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-    const saved=await client.query(`INSERT INTO orders(order_no,customer_name,phone,wilaya_code,wilaya_name,commune_name,address,delivery_type,subtotal,shipping_cost,total,items,notes)
-      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13) RETURNING *`,
-      [orderNo,customerName.trim().slice(0,120),cleanPhone,wilayaCode,location.rows[0].name_ar,communeName.trim(),String(address).slice(0,500),deliveryType,subtotal,shipping,subtotal+shipping,JSON.stringify(itemSnapshots),String(notes).slice(0,500)]);
+    const saved=await client.query(`INSERT INTO orders(order_no,customer_name,phone,wilaya_code,wilaya_name,commune_name,address,delivery_type,subtotal,shipping_cost,total,items,notes,promo_code,discount_amount)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14,$15) RETURNING *`,
+      [orderNo,customerName.trim().slice(0,120),cleanPhone,wilayaCode,location.rows[0].name_ar,communeName.trim(),String(address).slice(0,500),deliveryType,subtotal,shipping,finalTotal,JSON.stringify(itemSnapshots),String(notes).slice(0,500),promoCode,discountAmount]);
     await client.query('COMMIT');
     const telegramTask = notifyOrder(saved.rows[0]).catch(async e => {
       console.error('Telegram notification failure:', e.message);
@@ -416,6 +453,7 @@ function normalizeProduct(body){
   if(stockRaw!==null&&(!Number.isSafeInteger(stockRaw)||stockRaw<0)) throw Object.assign(new Error('المخزون يجب أن يكون عدداً صحيحاً غير سالب'),{status:400});
   const colors=Array.isArray(body.colors)?body.colors.map(c=>({name:String(c.name||'').trim().slice(0,40),hex:/^#[0-9a-f]{6}$/i.test(c.hex)?c.hex:'#777777'})).filter(c=>c.name).slice(0,30):[];
   const images=Array.isArray(body.images)?body.images.filter(x=>typeof x==='string'&&/^\/api\/media\/\d+$/.test(x)).slice(0,8):[];
+  const optionGroups=Array.isArray(body.optionGroups)?body.optionGroups.slice(0,20).map((g,i)=>({name:String(g.name||'').trim().slice(0,60),required:g.required!==false,values:Array.isArray(g.values)?g.values.map(v=>String(v).trim().slice(0,80)).filter(Boolean).slice(0,50):[]})).filter(g=>g.name&&g.values.length):[];
   const offers=Array.isArray(body.offers)?body.offers.filter(o=>['quantity','buy_get','free_shipping'].includes(o.type)).slice(0,20).map(o=>{
     const int=(value,fallback,min=1)=>{const n=Number(value);return Number.isSafeInteger(n)&&n>=min?n:fallback;};
     const base={type:o.type,label:String(o.label||'').slice(0,100)};
@@ -423,13 +461,13 @@ function normalizeProduct(body){
     if(o.type==='buy_get')return {...base,buyQty:int(o.buyQty,4),freeQty:int(o.freeQty,1)};
     return {...base,minQty:int(o.minQty,3)};
   }):[];
-  return {title,description:String(body.description||'').slice(0,5000),category:String(body.category||'عام').trim().slice(0,80)||'عام',price,compare_at_price:compareRaw,stock:stockRaw,colors,images,offers,featured:Boolean(body.featured),active:body.active!==false};
+  return {title,description:String(body.description||'').slice(0,5000),option_groups:optionGroups,category:String(body.category||'عام').trim().slice(0,80)||'عام',price,compare_at_price:compareRaw,stock:stockRaw,colors,images,offers,featured:Boolean(body.featured),active:body.active!==false};
 }
 app.post('/api/admin/products',adminAuth,async(req,res,next)=>{
-  try{const p=normalizeProduct(req.body);const r=await pool.query(`INSERT INTO products(title,description,category,price,compare_at_price,stock,colors,images,offers,featured,active) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9::jsonb,$10,$11) RETURNING *`,[p.title,p.description,p.category,p.price,p.compare_at_price,p.stock,JSON.stringify(p.colors),JSON.stringify(p.images),JSON.stringify(p.offers),p.featured,p.active]);json(res,r.rows[0],201);}catch(e){json(res,{error:e.status?e.message:'تعذر حفظ المنتج'},e.status||500);if(!e.status)console.error(e);}
+  try{const p=normalizeProduct(req.body);const r=await pool.query(`INSERT INTO products(title,description,category,price,compare_at_price,stock,colors,images,offers,option_groups,featured,active) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9::jsonb,$10::jsonb,$11,$12) RETURNING *`,[p.title,p.description,p.category,p.price,p.compare_at_price,p.stock,JSON.stringify(p.colors),JSON.stringify(p.images),JSON.stringify(p.offers),JSON.stringify(p.option_groups),p.featured,p.active]);json(res,r.rows[0],201);}catch(e){json(res,{error:e.status?e.message:'تعذر حفظ المنتج'},e.status||500);if(!e.status)console.error(e);}
 });
 app.put('/api/admin/products/:id',adminAuth,async(req,res,next)=>{
-  try{const p=normalizeProduct(req.body);const r=await pool.query(`UPDATE products SET title=$1,description=$2,category=$3,price=$4,compare_at_price=$5,stock=$6,colors=$7::jsonb,images=$8::jsonb,offers=$9::jsonb,featured=$10,active=$11,updated_at=NOW() WHERE id=$12 RETURNING *`,[p.title,p.description,p.category,p.price,p.compare_at_price,p.stock,JSON.stringify(p.colors),JSON.stringify(p.images),JSON.stringify(p.offers),p.featured,p.active,req.params.id]);if(!r.rowCount)return json(res,{error:'المنتج غير موجود'},404);json(res,r.rows[0]);}catch(e){json(res,{error:e.status?e.message:'تعذر تعديل المنتج'},e.status||500);if(!e.status)console.error(e);}
+  try{const p=normalizeProduct(req.body);const r=await pool.query(`UPDATE products SET title=$1,description=$2,category=$3,price=$4,compare_at_price=$5,stock=$6,colors=$7::jsonb,images=$8::jsonb,offers=$9::jsonb,option_groups=$10::jsonb,featured=$11,active=$12,updated_at=NOW() WHERE id=$13 RETURNING *`,[p.title,p.description,p.category,p.price,p.compare_at_price,p.stock,JSON.stringify(p.colors),JSON.stringify(p.images),JSON.stringify(p.offers),JSON.stringify(p.option_groups),p.featured,p.active,req.params.id]);if(!r.rowCount)return json(res,{error:'المنتج غير موجود'},404);json(res,r.rows[0]);}catch(e){json(res,{error:e.status?e.message:'تعذر تعديل المنتج'},e.status||500);if(!e.status)console.error(e);}
 });
 app.delete('/api/admin/products/:id',adminAuth,async(req,res,next)=>{try{const r=await pool.query('UPDATE products SET active=false,updated_at=NOW() WHERE id=$1 RETURNING id',[req.params.id]);if(!r.rowCount)return json(res,{error:'المنتج غير موجود'},404);json(res,{ok:true});}catch(e){next(e);}});
 function validImageBytes(file){
@@ -530,6 +568,21 @@ app.post('/api/telegram/webhook',async(req,res)=>{
   }
 });
 
+
+// Promotion codes: validated and calculated on the server, never trusted from the browser.
+app.get('/api/admin/promos',adminAuth,async(_req,res,next)=>{try{const r=await pool.query('SELECT * FROM promo_codes ORDER BY created_at DESC');json(res,r.rows);}catch(e){next(e);}});
+app.post('/api/admin/promos',adminAuth,async(req,res,next)=>{try{const b=req.body||{},code=String(b.code||'').trim().toUpperCase(),type=b.discountType==='fixed'?'fixed':'percent',value=Number(b.discountValue),minimum=Number(b.minimumSubtotal||0);if(!/^[A-Z0-9_-]{3,32}$/.test(code)||!Number.isSafeInteger(value)||value<1||value>(type==='percent'?100:10000000)||!Number.isSafeInteger(minimum)||minimum<0)return json(res,{error:'تحقق من الرمز ونوع وقيمة التخفيض والحد الأدنى'},400);const r=await pool.query(`INSERT INTO promo_codes(code,description,discount_type,discount_value,minimum_subtotal,active,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *`,[code,String(b.description||'').slice(0,200),type,value,minimum,b.active!==false,b.expiresAt||null]);json(res,r.rows[0],201);}catch(e){if(e.code==='23505')return json(res,{error:'رمز الخصم موجود مسبقاً'},409);next(e);}});
+app.put('/api/admin/promos/:id',adminAuth,async(req,res,next)=>{try{const b=req.body||{},code=String(b.code||'').trim().toUpperCase(),type=b.discountType==='fixed'?'fixed':'percent',value=Number(b.discountValue),minimum=Number(b.minimumSubtotal||0);if(!/^[A-Z0-9_-]{3,32}$/.test(code)||!Number.isSafeInteger(value)||value<1||value>(type==='percent'?100:10000000)||!Number.isSafeInteger(minimum)||minimum<0)return json(res,{error:'بيانات الرمز غير صالحة'},400);const r=await pool.query('UPDATE promo_codes SET code=$1,description=$2,discount_type=$3,discount_value=$4,minimum_subtotal=$5,active=$6,expires_at=$7,updated_at=NOW() WHERE id=$8 RETURNING *',[code,String(b.description||'').slice(0,200),type,value,minimum,b.active!==false,b.expiresAt||null,req.params.id]);if(!r.rowCount)return json(res,{error:'الرمز غير موجود'},404);json(res,r.rows[0]);}catch(e){if(e.code==='23505')return json(res,{error:'رمز الخصم موجود مسبقاً'},409);next(e);}});
+app.delete('/api/admin/promos/:id',adminAuth,async(req,res,next)=>{try{const r=await pool.query('DELETE FROM promo_codes WHERE id=$1 RETURNING id',[req.params.id]);if(!r.rowCount)return json(res,{error:'الرمز غير موجود'},404);json(res,{ok:true});}catch(e){next(e);}});
+app.post('/api/promo/validate',async(req,res,next)=>{try{const code=String(req.body?.code||'').trim().toUpperCase(),subtotal=Number(req.body?.subtotal);if(!code||!Number.isSafeInteger(subtotal)||subtotal<0)return json(res,{error:'أدخل رمزاً ومجموعاً صحيحاً'},400);const r=await pool.query("SELECT * FROM promo_codes WHERE code=$1 AND active=TRUE AND (starts_at IS NULL OR starts_at<=NOW()) AND (expires_at IS NULL OR expires_at>=NOW())",[code]);if(!r.rowCount)return json(res,{error:'رمز الخصم غير صالح أو منتهي الصلاحية'},404);const p=r.rows[0];if(subtotal<Number(p.minimum_subtotal))return json(res,{error:`الحد الأدنى ${money(p.minimum_subtotal)}`},400);const discount=p.discount_type==='percent'?Math.floor(subtotal*Math.min(100,Number(p.discount_value))/100):Math.min(subtotal,Number(p.discount_value));json(res,{ok:true,code:p.code,discount,description:p.description});}catch(e){next(e);}});
+// Landing pages can only be edited by authenticated admins; only active pages are public.
+app.get('/api/admin/landings',adminAuth,async(_req,res,next)=>{try{const r=await pool.query('SELECT * FROM landing_pages ORDER BY updated_at DESC');json(res,r.rows);}catch(e){next(e);}});
+app.post('/api/admin/landings',adminAuth,async(req,res,next)=>{try{const b=req.body||{},slug=String(b.slug||'').trim().toLowerCase();if(!/^[a-z0-9-]{3,80}$/.test(slug)||!String(b.title||'').trim())return json(res,{error:'أدخل عنواناً ورابطاً إنجليزياً صالحاً (حروف وأرقام وشرطة)'},400);const highlights=Array.isArray(b.highlights)?b.highlights.map(x=>String(x).slice(0,160)).slice(0,12):[];const r=await pool.query('INSERT INTO landing_pages(slug,title,headline,description,image_url,highlights,product_id,cta_text,active) VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9) RETURNING *',[slug,String(b.title).slice(0,180),String(b.headline||'').slice(0,240),String(b.description||'').slice(0,3000),String(b.imageUrl||'').slice(0,500),JSON.stringify(highlights),b.productId||null,String(b.ctaText||'اطلب الآن').slice(0,80),b.active===true]);json(res,r.rows[0],201);}catch(e){if(e.code==='23505')return json(res,{error:'الرابط مستخدم مسبقاً'},409);next(e);}});
+app.put('/api/admin/landings/:id',adminAuth,async(req,res,next)=>{try{const b=req.body||{},slug=String(b.slug||'').trim().toLowerCase();if(!/^[a-z0-9-]{3,80}$/.test(slug)||!String(b.title||'').trim())return json(res,{error:'بيانات صفحة الهبوط غير صالحة'},400);const highlights=Array.isArray(b.highlights)?b.highlights.map(x=>String(x).slice(0,160)).slice(0,12):[];const r=await pool.query('UPDATE landing_pages SET slug=$1,title=$2,headline=$3,description=$4,image_url=$5,highlights=$6::jsonb,product_id=$7,cta_text=$8,active=$9,updated_at=NOW() WHERE id=$10 RETURNING *',[slug,String(b.title).slice(0,180),String(b.headline||'').slice(0,240),String(b.description||'').slice(0,3000),String(b.imageUrl||'').slice(0,500),JSON.stringify(highlights),b.productId||null,String(b.ctaText||'اطلب الآن').slice(0,80),b.active===true,req.params.id]);if(!r.rowCount)return json(res,{error:'الصفحة غير موجودة'},404);json(res,r.rows[0]);}catch(e){if(e.code==='23505')return json(res,{error:'الرابط مستخدم مسبقاً'},409);next(e);}});
+app.delete('/api/admin/landings/:id',adminAuth,async(req,res,next)=>{try{const r=await pool.query('DELETE FROM landing_pages WHERE id=$1 RETURNING id',[req.params.id]);if(!r.rowCount)return json(res,{error:'الصفحة غير موجودة'},404);json(res,{ok:true});}catch(e){next(e);}});
+app.get('/api/landing/:slug',async(req,res,next)=>{try{const r=await pool.query('SELECT l.*,p.title AS product_title FROM landing_pages l LEFT JOIN products p ON p.id=l.product_id AND p.active=TRUE WHERE l.slug=$1 AND l.active=TRUE',[req.params.slug]);if(!r.rowCount)return json(res,{error:'الصفحة غير موجودة'},404);json(res,r.rows[0]);}catch(e){next(e);}});
+app.get('/landing/:slug',async(req,res,next)=>{try{const r=await pool.query('SELECT * FROM landing_pages WHERE slug=$1 AND active=TRUE',[req.params.slug]);if(!r.rowCount)return res.sendStatus(404);const l=r.rows[0],title=escapeHtml(l.title),headline=escapeHtml(l.headline||l.title),desc=escapeHtml(l.description||l.headline||l.title).slice(0,300),canonical=`${siteBase()}/landing/${l.slug}`,image=l.image_url?`<img class="hero" src="${escapeHtml(l.image_url)}" alt="${title}">`:'';const highlights=Array.isArray(l.highlights)?l.highlights:[];const cta=l.product_id?`/product/${l.product_id}`:'/';const html=`<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title} | SACI ACCESSOIRES</title><meta name="description" content="${desc}"><link rel="canonical" href="${canonical}"><meta property="og:type" content="website"><meta property="og:title" content="${title}"><meta property="og:description" content="${desc}"><meta property="og:url" content="${canonical}">${l.image_url?`<meta property="og:image" content="${escapeHtml(l.image_url)}">`:''}<style>*{box-sizing:border-box}body{margin:0;background:#101512;color:#f7f2e8;font-family:Arial,sans-serif}.wrap{max-width:850px;margin:40px auto;padding:24px}.card{background:#1a211d;border:1px solid #b9964b;border-radius:22px;padding:28px;text-align:center}.hero{max-width:100%;max-height:460px;object-fit:contain;border-radius:16px;margin:8px auto 24px}h1{color:#d4b15f;font-size:clamp(28px,5vw,48px)}p{line-height:1.9;color:#e4e0d7}.points{list-style:none;padding:0}.points li{padding:10px;border-bottom:1px solid #39423b}.cta{display:inline-block;background:#c9a44c;color:#171a15;text-decoration:none;font-weight:bold;padding:15px 30px;border-radius:12px;margin-top:20px}</style></head><body><main class="wrap"><article class="card"><b>SACI ACCESSOIRES</b>${image}<h1>${headline}</h1><p>${desc}</p>${highlights.length?`<ul class="points">${highlights.map(x=>`<li>${escapeHtml(x)}</li>`).join('')}</ul>`:''}<a class="cta" href="${cta}">${escapeHtml(l.cta_text||'اطلب الآن')}</a></article></main></body></html>`;res.type('html').send(html);}catch(e){next(e);}});
+
 app.get('/api/admin/settings',adminAuth,async(_req,res,next)=>{try{const r=await pool.query('SELECT key,value FROM store_settings');json(res,Object.fromEntries(r.rows.map(x=>[x.key,x.value])));}catch(e){next(e);}});
 app.put('/api/admin/settings',adminAuth,async(req,res,next)=>{try{
   const keys=['hero_title','hero_subtitle','announcement_messages','hero_slides','store_name','store_description','store_logo','logo_shape', ...SOCIAL_PLATFORMS.map(x=>`social_${x}`)];
@@ -559,5 +612,5 @@ export { app };
 // Long polling is intentionally disabled there; Telegram callbacks must use the HTTPS webhook.
 if (!process.env.VERCEL) {
   const port=Number(process.env.PORT||3000);
-  app.listen(port,'0.0.0.0',()=>{ console.log(`SACI ACCESSOIRES V3.1.4 listening on ${port}`); void startLocalTelegramPolling(); });
+  app.listen(port,'0.0.0.0',()=>{ console.log(`SACI ACCESSOIRES V3.2.0 listening on ${port}`); void startLocalTelegramPolling(); });
 }

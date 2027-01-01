@@ -33,3 +33,6 @@
 .social-settings-panel .field{margin:0}
 .social-settings-help{padding:8px 10px;border-radius:9px;background:#f1eadb;color:#74623f!important}
 @media(max-width:680px){.social-settings-panel{padding:11px}.social-settings-panel .field input{font-size:14px;min-height:43px}}
+
+/* SACI V3.2 campaign editor */
+#page-campaigns .panel-card{padding:22px}#page-campaigns .form-grid{margin:16px 0}#page-campaigns .log-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px;border-bottom:1px solid rgba(180,150,80,.2)}#page-campaigns .log-row small{display:block;margin-top:5px}

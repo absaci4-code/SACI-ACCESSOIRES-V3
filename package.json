@@ -1,9 +1,9 @@
 {
   "name": "saci-accessoires-v3",
-  "version": "3.1.4",
+  "version": "3.2.0",
   "private": true,
   "type": "module",
-  "description": "SACI ACCESSOIRES V3.1.4 — Vercel-compatible Express deployment entry and webhook mode.",
+  "description": "SACI ACCESSOIRES V3.2.0 — Vercel-compatible Express deployment entry and webhook mode.",
   "engines": {
     "node": ">=20.11"
   },

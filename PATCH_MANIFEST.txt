@@ -1,0 +1,5 @@
+SACI ACCESSOIRES V3.2.0 PATCH
+
+Files in this ZIP are overlays for the existing project root.
+Keep the existing .env file unchanged.
+Run: npm run migrate; npm run check; npm test
