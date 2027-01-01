@@ -28,18 +28,20 @@ test('admin has mobile-specific usability overrides', () => {
 
 test('storefront has an explicit device viewport and cache-busted mobile assets', () => {
   assert.match(html, /name=\"viewport\" content=\"width=device-width/);
-  assert.match(html, /styles\.css\?v=3\.3\.4/);
-  assert.match(html, /app\.js\?v=3\.3\.4/);
+  assert.match(html, /styles\.css\?v=3\.3\.5/);
+  assert.match(html, /app\.js\?v=3\.3\.5/);
   assert.match(html, /<script defer src="\/app\.js/);
   assert.match(appJs, /function getOfferPresentation\(/);
   assert.doesNotMatch(appJs, /^import /m);
 });
 
-test('product images are fully visible and rotate on homepage and in product details', () => {
+test('product images stay fixed on the homepage while the detail gallery remains available', () => {
   assert.match(css, /\.product-image img\{object-fit:contain!important/);
   assert.match(css, /\.modal-gallery>img\{object-fit:contain!important/);
-  assert.match(appJs, /homeImageTimer=setInterval\(rotateHomeProductImages,3000\)/);
+  assert.doesNotMatch(appJs, /homeImageTimer=setInterval\(rotateHomeProductImages,3000\)/);
   assert.match(appJs, /modalImageTimer=setInterval\(\(\)=>showProductImage\(state\.modalImageIndex\+1\),2000\)/);
+  assert.doesNotMatch(html, /class="benefit-strip"/);
+  assert.match(html, /id="languageSelect"/);
 });
 
 test('switching between product offers resets quantity to the selected offer', () => {
@@ -61,7 +63,7 @@ test('storefront reports API and runtime failures instead of leaving a silent bl
   assert.match(appJs, /function storeNotice\(/);
   assert.match(appJs, /unhandledrejection/);
   assert.match(appJs, /تعذر جلب المنتجات/);
-  assert.match(appJs, /loading=\"eager\"/);
+  assert.match(appJs, /index<4\?'eager':'lazy'/);
 });
 
 

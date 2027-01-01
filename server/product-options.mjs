@@ -49,3 +49,11 @@ export function cleanProductOptions(optionGroups, submittedOptions, productTitle
   }
   return clean;
 }
+
+export function cleanProductUnitOptions(optionGroups, submittedUnitOptions, expectedQuantity, productTitle = 'المنتج') {
+  const expected = Number(expectedQuantity);
+  if (!Array.isArray(submittedUnitOptions) || !Number.isSafeInteger(expected) || expected < 1 || submittedUnitOptions.length !== expected) {
+    throw Object.assign(new Error('يجب تحديد موديل أو خيارات كل قطعة على حدة'), { status: 400 });
+  }
+  return submittedUnitOptions.map((options, index) => cleanProductOptions(optionGroups, options, `${productTitle} (القطعة ${index + 1})`));
+}

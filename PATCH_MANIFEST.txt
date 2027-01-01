@@ -1,19 +1,9 @@
-SACI ACCESSOIRES V3.3.4 UPDATE
+SACI ACCESSOIRES V3.3.5 UPDATE
 
+Based on GitHub main commit 3bf7d4812deeaf9c4a184a3a8b2d1aec2a70f9b2 (V3.3.4).
 
-Included: guided landing designer, responsive landing templates, automatic product data binding, draft preview/publish flow, dependent product options (brand/model), no-schema-change installation, immediate Telegram callback acknowledgement with group-admin authorization, Telegram token-decryption diagnostics, tests and Arabic installation guide.
+Includes: remove homepage benefit strip; larger storefront typography; fixed homepage product-card images; lazy-loading; per-unit product option/model selection including bonus pieces; server-side validation; order snapshots shown in Admin and Telegram; optional FR/EN product translations; AR/FR/EN storefront language framework; dynamic product/category/landing sitemap; category SEO pages; Product and CollectionPage structured data; homepage/product/category/landing Open Graph and Twitter previews plus landing Product JSON-LD; first-party anonymous traffic/source analytics in Admin.
 
-Preservation: no .env, no node_modules, no database export, no backup deletion, no Git operation. Existing products, orders, old landing rows, Telegram configuration and webhook settings are not intentionally reset or deleted.
+Database: additive migration only (products.translations and store_analytics_events). It does not drop tables, delete products/orders, change Telegram credentials, or alter webhook settings. Run npm.cmd run migrate once after installing.
 
-Run: npm.cmd run migrate ; npm.cmd run check ; npm.cmd test
-
-V3.3.1: visual phone model picker, per-product compatible models, Telegram token health diagnostics, full webhook/group diagnostics, production webhook UI safety.
-
-V3.3.2: two-step phone/model merge buttons per product; optional landing-page image uploads (up to 8 extra images, 16 total); premium icon offer cards; exactly one landing order CTA connected to the existing product/checkout flow.
-
-V3.3.3 adds category controls, safe order cleanup, permanent product removal, period sales metrics, and a side-by-side landing gallery.
-
-Run: npm.cmd run check ; npm.cmd test (no schema migration required).
-
-V3.3.4 fixes offer switching quantity reset, shows full product images, rotates homepage product-card images every 3 seconds and product detail images every 2 seconds.
-No database schema migration is required.
+No .env, credentials, database dump, node_modules, Git history, or user backups are included. No Git commit/push/deploy is performed by this package.

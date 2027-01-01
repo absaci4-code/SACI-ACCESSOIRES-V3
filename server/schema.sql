@@ -55,6 +55,18 @@ CREATE TABLE IF NOT EXISTS products (
 CREATE INDEX IF NOT EXISTS products_active_idx ON products(active, featured, created_at DESC);
 ALTER TABLE products ADD COLUMN IF NOT EXISTS stock INTEGER;
 ALTER TABLE products ADD COLUMN IF NOT EXISTS option_groups JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS translations JSONB NOT NULL DEFAULT '{}'::jsonb;
+CREATE TABLE IF NOT EXISTS store_analytics_events (
+  id BIGSERIAL PRIMARY KEY,
+  visitor_id TEXT NOT NULL,
+  event_type TEXT NOT NULL CHECK (event_type IN ('page_view','product_view')),
+  source TEXT NOT NULL DEFAULT 'direct',
+  page_path TEXT NOT NULL DEFAULT '/',
+  product_id BIGINT REFERENCES products(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS store_analytics_created_idx ON store_analytics_events(created_at DESC);
+CREATE INDEX IF NOT EXISTS store_analytics_source_idx ON store_analytics_events(source,created_at DESC);
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS promo_code TEXT;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS discount_amount INTEGER NOT NULL DEFAULT 0;
 

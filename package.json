@@ -1,9 +1,9 @@
 {
   "name": "saci-accessoires-v3",
-  "version": "3.3.4",
+  "version": "3.3.5",
   "private": true,
   "type": "module",
-  "description": "SACI ACCESSOIRES V3.3.4 — offer switching fix and timed full product image galleries.",
+  "description": "SACI ACCESSOIRES V3.3.5 — Global SEO, language readiness, visitor analytics and per-piece model choices.",
   "engines": {
     "node": ">=20.11"
   },
@@ -15,7 +15,7 @@
     "dev": "node --watch server/index.mjs",
     "start": "node server/index.mjs",
     "test": "node --test",
-    "check": "node --check index.mjs && node --check server/index.mjs && node --check server/security.mjs && node --check server/telegram-auth.mjs && node --check server/telegram-order-actions.mjs && node --check server/pricing.mjs && node --check server/reviews.mjs && node --check public/app.js && node --check public/admin.js && node --check public/phone-catalog.js && node --check scripts/migrate.mjs && node --check scripts/setup.mjs && node --check scripts/create-admin.mjs && node --check scripts/diagnose-telegram.mjs && node --check server/telegram-config.mjs && node --check server/phone.mjs && node --check server/landing-pages.mjs && node --check server/product-options.mjs && node --check server/social-links.mjs && node --check public/offer-ui.mjs && node --check server/category-catalog.mjs"
+    "check": "node --check index.mjs && node --check server/index.mjs && node --check server/security.mjs && node --check server/telegram-auth.mjs && node --check server/telegram-order-actions.mjs && node --check server/pricing.mjs && node --check server/reviews.mjs && node --check public/app.js && node --check public/admin.js && node --check public/phone-catalog.js && node --check scripts/migrate.mjs && node --check scripts/setup.mjs && node --check scripts/create-admin.mjs && node --check scripts/diagnose-telegram.mjs && node --check server/telegram-config.mjs && node --check server/phone.mjs && node --check server/landing-pages.mjs && node --check server/product-options.mjs && node --check server/social-links.mjs && node --check public/offer-ui.mjs && node --check server/category-catalog.mjs && node --check server/product-translations.mjs"
   },
   "dependencies": {
     "@vercel/functions": "^4.0.10",

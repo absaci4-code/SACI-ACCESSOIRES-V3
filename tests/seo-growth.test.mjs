@@ -1,0 +1,13 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+const html=await readFile(new URL('../public/index.html',import.meta.url),'utf8');
+const robots=await readFile(new URL('../public/robots.txt',import.meta.url),'utf8');
+const app=await readFile(new URL('../public/app.js',import.meta.url),'utf8');
+const server=await readFile(new URL('../server/index.mjs',import.meta.url),'utf8');
+const landing=await readFile(new URL('../server/landing-pages.mjs',import.meta.url),'utf8');
+const schema=await readFile(new URL('../server/schema.sql',import.meta.url),'utf8');
+test('homepage benefits are removed and language selector is available',()=>{assert.doesNotMatch(html,/class="benefit-strip"/);assert.match(html,/id="languageSelect"/);assert.match(app,/STORE_UI/)});
+test('sitemap covers active products, categories and published landing pages',()=>{assert.match(server,/app.get\('\/sitemap\.xml'/);assert.match(server,/SELECT category,MAX\(updated_at\) AS updated_at FROM products/);assert.match(server,/SELECT slug,updated_at FROM landing_pages WHERE active=true/);assert.match(server,/app.get\('\/category\/:slug'/)});
+test('SEO metadata includes Product schema and social preview images',()=>{assert.match(server,/'@type':'Product'/);assert.match(server,/twitter:image/);assert.match(landing,/twitter:card/);assert.match(landing,/structuredData/)});
+test('first-party analytics migration stores anonymous event fields without IP columns',()=>{assert.match(server,/app.post\('\/api\/analytics\/event'/);assert.match(server,/visitorId/);assert.match(schema,/CREATE TABLE IF NOT EXISTS store_analytics_events/);assert.doesNotMatch(schema,/ip_address|user_agent/i)});

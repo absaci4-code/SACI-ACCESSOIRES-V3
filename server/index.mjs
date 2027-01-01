@@ -20,7 +20,8 @@ import { normalizeAlgerianPhone } from './phone.mjs';
 import { normalizeSocialLink, SOCIAL_PLATFORMS } from './social-links.mjs';
 import { parseTelegramOrderAction, applyTelegramOrderAction } from './telegram-order-actions.mjs';
 import { landingSlug, renderLandingPageHtml, normalizeLandingImages } from './landing-pages.mjs';
-import { normalizeOptionGroups, cleanProductOptions } from './product-options.mjs';
+import { normalizeOptionGroups, cleanProductOptions, cleanProductUnitOptions } from './product-options.mjs';
+import { normalizeProductTranslations } from './product-translations.mjs';
 import { normalizeCategoryCatalog, setCategoryActive, removeUnusedCategory } from './category-catalog.mjs';
 
 const app = express();
@@ -43,26 +44,69 @@ const publicDir = fileURLToPath(new URL('../public', import.meta.url));
 const siteBase = () => String(process.env.PUBLIC_BASE_URL || 'https://saci-accessoires-v3.vercel.app').replace(/\/$/, '');
 app.get('/sitemap.xml', async (_req,res) => {
   try {
-    const r=await pool.query('SELECT id,updated_at FROM products WHERE active=true ORDER BY updated_at DESC');
-    const landings=await pool.query('SELECT slug,updated_at FROM landing_pages WHERE active=true');
-    const urls=[`${siteBase()}/` ,`${siteBase()}/admin` ,...r.rows.map(p=>`${siteBase()}/product/${p.id}`),...landings.rows.map(l=>`${siteBase()}/landing/${l.slug}`)];
-    const xml='<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'+urls.map((u,i)=>`<url><loc>${u.replace(/&/g,'&amp;')}</loc>${i>1&&r.rows[i-2]?.updated_at?`<lastmod>${new Date(r.rows[i-2].updated_at).toISOString()}</lastmod>`:''}</url>`).join('')+'</urlset>';
+    const [products, categories, landings, categorySettings] = await Promise.all([
+      pool.query('SELECT id,updated_at FROM products WHERE active=true ORDER BY updated_at DESC'),
+      pool.query('SELECT category,MAX(updated_at) AS updated_at FROM products WHERE active=true GROUP BY category ORDER BY category'),
+      pool.query('SELECT slug,updated_at FROM landing_pages WHERE active=true'),
+      pool.query("SELECT value FROM store_settings WHERE key='product_categories'")
+    ]);
+    const configured=categorySettings.rows[0]?.value;
+    const visible=Array.isArray(configured)?new Set(configured.filter(x=>typeof x==='string'||x?.active!==false).map(x=>typeof x==='string'?x:x.name)):null;
+    const categoryRows=Array.isArray(configured)?categories.rows.filter(row=>visible.has(row.category)):categories.rows;
+    const entries=[{url:'/',date:null},...products.rows.map(p=>({url:`/product/${p.id}`,date:p.updated_at})),...categoryRows.map(c=>({url:`/category/${encodeURIComponent(c.category)}`,date:c.updated_at})),...landings.rows.map(l=>({url:`/landing/${encodeURIComponent(l.slug)}`,date:l.updated_at}))];
+    const xmlEscape=value=>String(value).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&apos;');
+    const xml='<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'+entries.map(entry=>`<url><loc>${xmlEscape(siteBase()+entry.url)}</loc>${entry.date?`<lastmod>${new Date(entry.date).toISOString()}</lastmod>`:''}</url>`).join('')+'</urlset>';
     res.type('application/xml').send(xml);
   } catch(e) { console.error('Sitemap error:',e.message); res.status(500).type('text').send('Sitemap unavailable'); }
 });
-app.get('/product/:id', async (req,res,next) => {
+app.get('/category/:slug', async (req,res,next) => {
   try {
-    const r=await pool.query('SELECT id,title,description,price,images,category FROM products WHERE id=$1 AND active=true',[req.params.id]);
-    if(!r.rowCount)return res.sendStatus(404);
-    const p=r.rows[0], html=readFileSync(new URL('../public/index.html',import.meta.url),'utf8');
-    const title=String(p.title).replace(/[&<>\"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[c]));
-    const description=String(p.description||`اكتشف ${p.title} لدى SACI ACCESSOIRES واطلبه مباشرة.`).replace(/[&<>\"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[c])).slice(0,300);
-    const canonical=`${siteBase()}/product/${p.id}`, image=(p.images||[])[0]||'';
-    const meta=`<title>${title} | SACI ACCESSOIRES</title><meta name="description" content="${description}"><link rel="canonical" href="${canonical}"><meta property="og:type" content="product"><meta property="og:title" content="${title}"><meta property="og:description" content="${description}"><meta property="og:url" content="${canonical}">${image?`<meta property="og:image" content="${siteBase()}${image}">`:''}<meta name="twitter:card" content="summary_large_image"><script type="application/ld+json">${JSON.stringify({'@context':'https://schema.org','@type':'Product',name:p.title,description:p.description||'',category:p.category,image:(p.images||[]).map(x=>`${siteBase()}${x}`),offers:{'@type':'Offer',price:String(p.price),priceCurrency:'DZD',availability:'https://schema.org/InStock',url:canonical}}).replace(/</g,'\\u003c')}</script>`;
-    res.type('html').send(html.replace(/<title>[\s\S]*?<\/title>/i,meta));
+    const category=String(req.params.slug||'').trim().slice(0,80);
+    const result=await pool.query('SELECT id,title,description,category,price,images,translations FROM products WHERE active=true AND category=$1 ORDER BY featured DESC,created_at DESC',[category]);
+    if(!result.rowCount)return res.sendStatus(404);
+    const lang=['fr','en'].includes(req.query.lang)?req.query.lang:'ar';
+    const first=result.rows[0], translatedCategory=first.translations?.[lang]?.category||category;
+    const title=`${translatedCategory} | SACI ACCESSOIRES`;
+    const description=String(first.translations?.[lang]?.description||first.description||`تسوق ${category} من SACI ACCESSOIRES مع الطلب المباشر والتوصيل في الجزائر.`).slice(0,280);
+    const canonical=`${siteBase()}/category/${encodeURIComponent(category)}`;
+    const image=first.images?.[0]||'';
+    const absoluteImage=image?( /^https?:\/\//i.test(image)?image:`${siteBase()}${String(image).startsWith('/')?'':'/'}${image}`):'';
+    const safe=value=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    const list=result.rows.map((p,index)=>({'@type':'ListItem',position:index+1,name:p.translations?.[lang]?.title||p.title,url:`${siteBase()}/product/${p.id}`}));
+    const jsonLd={'@context':'https://schema.org','@type':'CollectionPage',name:title,description,url:canonical,inLanguage:lang,mainEntity:{'@type':'ItemList',itemListElement:list}};
+    const meta=`<title>${safe(title)}</title><meta name="description" content="${safe(description)}"><link rel="canonical" href="${canonical}"><link rel="alternate" hreflang="ar-DZ" href="${canonical}?lang=ar"><link rel="alternate" hreflang="fr-DZ" href="${canonical}?lang=fr"><link rel="alternate" hreflang="en" href="${canonical}?lang=en"><meta property="og:type" content="website"><meta property="og:title" content="${safe(title)}"><meta property="og:description" content="${safe(description)}"><meta property="og:url" content="${canonical}">${absoluteImage?`<meta property="og:image" content="${absoluteImage}">`:''}<meta name="twitter:card" content="summary_large_image">${absoluteImage?`<meta name="twitter:image" content="${absoluteImage}">`:''}<script type="application/ld+json">${JSON.stringify(jsonLd).replace(/</g,'\\u003c')}</script>`;
+    const html=readFileSync(new URL('../public/index.html',import.meta.url),'utf8').replace(/<meta name="description"[^>]*>/i,'').replace(/<title>[\s\S]*?<\/title>/i,meta);
+    res.type('html').send(html);
   } catch(e){next(e);}
 });
-app.use(express.static(publicDir));
+app.get('/product/:id', async (req,res,next) => {
+  try {
+    const r=await pool.query('SELECT id,title,description,price,stock,images,category,translations FROM products WHERE id=$1 AND active=true',[req.params.id]);
+    if(!r.rowCount)return res.sendStatus(404);
+    const p=r.rows[0],html=readFileSync(new URL('../public/index.html',import.meta.url),'utf8');
+    const lang=['fr','en'].includes(req.query.lang)?req.query.lang:'ar',translation=p.translations?.[lang]||{};
+    const productTitle=translation.title||p.title,productDescription=translation.description||p.description||`اكتشف ${productTitle} لدى SACI ACCESSOIRES واطلبه مباشرة.`;
+    const safe=value=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    const canonical=`${siteBase()}/product/${p.id}`,images=(p.images||[]).map(x=>/^https?:\/\//i.test(x)?x:`${siteBase()}${String(x).startsWith('/')?'':'/'}${x}`);
+    const jsonLd={'@context':'https://schema.org','@type':'Product',name:productTitle,description:productDescription,category:translation.category||p.category,sku:String(p.id),image:images,offers:{'@type':'Offer',price:String(p.price),priceCurrency:'DZD',availability:p.stock===0?'https://schema.org/OutOfStock':'https://schema.org/InStock',url:canonical},inLanguage:lang};
+    const meta=`<title>${safe(productTitle)} | SACI ACCESSOIRES</title><meta name="description" content="${safe(productDescription.slice(0,300))}"><link rel="canonical" href="${canonical}"><link rel="alternate" hreflang="ar-DZ" href="${canonical}?lang=ar"><link rel="alternate" hreflang="fr-DZ" href="${canonical}?lang=fr"><link rel="alternate" hreflang="en" href="${canonical}?lang=en"><meta property="og:type" content="product"><meta property="og:title" content="${safe(productTitle)}"><meta property="og:description" content="${safe(productDescription.slice(0,300))}"><meta property="og:url" content="${canonical}">${images[0]?`<meta property="og:image" content="${images[0]}">`:''}<meta name="twitter:card" content="summary_large_image">${images[0]?`<meta name="twitter:image" content="${images[0]}">`:''}<script type="application/ld+json">${JSON.stringify(jsonLd).replace(/</g,'\\u003c')}</script>`;
+    res.type('html').send(html.replace(/<meta name="description"[^>]*>/i,'').replace(/<title>[\s\S]*?<\/title>/i,meta));
+  } catch(e){next(e);}
+});
+app.get('/', async (_req,res) => {
+  try {
+    const html=readFileSync(new URL('../public/index.html',import.meta.url),'utf8');
+    const first=await pool.query('SELECT images FROM products WHERE active=true ORDER BY featured DESC,created_at DESC LIMIT 1');
+    const image=first.rows[0]?.images?.[0]||'';
+    const absoluteImage=image?( /^https?:\/\//i.test(image)?image:`${siteBase()}${String(image).startsWith('/')?'':'/'}${image}`):'';
+    const meta=`<link rel="canonical" href="${siteBase()}/"><link rel="alternate" hreflang="ar-DZ" href="${siteBase()}/?lang=ar"><link rel="alternate" hreflang="fr-DZ" href="${siteBase()}/?lang=fr"><link rel="alternate" hreflang="en" href="${siteBase()}/?lang=en"><link rel="alternate" hreflang="x-default" href="${siteBase()}/"><meta name="description" content="SACI ACCESSOIRES — إكسسوارات الهاتف وعروض متنوعة مع توصيل عبر ولايات الجزائر"><meta property="og:type" content="website"><meta property="og:site_name" content="SACI ACCESSOIRES"><meta property="og:title" content="SACI ACCESSOIRES — إكسسوارات الهاتف في الجزائر"><meta property="og:description" content="اكتشف إكسسوارات الهاتف والعروض واطلب مباشرة مع التوصيل حسب الولاية والبلدية."><meta property="og:url" content="${siteBase()}/">${absoluteImage?`<meta property="og:image" content="${absoluteImage}">`:''}<meta name="twitter:card" content="summary_large_image">${absoluteImage?`<meta name="twitter:image" content="${absoluteImage}">`:''}<script type="application/ld+json">${JSON.stringify({'@context':'https://schema.org','@type':'OnlineStore',name:'SACI ACCESSOIRES',url:siteBase()+'/',description:'متجر إكسسوارات الهاتف في الجزائر مع الطلب المباشر والتوصيل حسب الولاية والبلدية.',availableLanguage:['ar','fr','en'],currenciesAccepted:'DZD',areaServed:{'@type':'Country',name:'Algeria'}}).replace(/</g,'\u003c')}</script>`;
+    res.type('html').send(html.replace(/<meta name="description"[^>]*>/i,'').replace('</head>',meta+'</head>'));
+  } catch(error) {
+    console.error('Homepage SEO metadata fallback:',error.message);
+    res.sendFile(fileURLToPath(new URL('../public/index.html',import.meta.url)));
+  }
+});
+app.use(express.static(publicDir));app.use(express.static(publicDir));
 app.get('/admin', (_req,res) => {
   if (process.env.VERCEL) return res.redirect(307, '/admin.html');
   return res.sendFile(fileURLToPath(new URL('../public/admin.html', import.meta.url)));
@@ -70,6 +114,7 @@ app.get('/admin', (_req,res) => {
 app.use('/api/admin/login', rateLimit({ windowMs: 15 * 60 * 1000, limit: 8, standardHeaders: 'draft-7', legacyHeaders: false }));
 app.use('/api/orders', rateLimit({ windowMs: 10 * 60 * 1000, limit: 20, standardHeaders: 'draft-7', legacyHeaders: false }));
 app.use('/api/reviews', rateLimit({ windowMs: 60 * 60 * 1000, limit: 8, standardHeaders: 'draft-7', legacyHeaders: false }));
+app.use('/api/analytics/event', rateLimit({ windowMs: 60 * 60 * 1000, limit: 120, standardHeaders: 'draft-7', legacyHeaders: false }));
 
 const COOKIE = 'saci_admin';
 const mediaUpload = multer({
@@ -161,7 +206,8 @@ async function notifyOrder(order) {
   const recipients = [...new Set([config.group_chat_id].filter(Boolean))];
   if (!recipients.length) return;
   const items = typeof order.items === 'string' ? JSON.parse(order.items) : order.items;
-  const lines = items.map(i => `• ${escapeHtml(i.title)} × ${i.quantity}${i.freeQty?` + ${i.freeQty} مجاناً`:''}${i.color ? ` — ${escapeHtml(i.color)}` : ''}${i.options&&Object.keys(i.options).length?` — ${escapeHtml(Object.entries(i.options).map(([k,v])=>`${k}: ${v}`).join('، '))}`:''}: ${money(i.total)}`).join('\n');
+  const lines = items.map(i => { const shared=i.options&&Object.keys(i.options).length?` — ${escapeHtml(Object.entries(i.options).map(([k,v])=>`${k}: ${v}`).join('، '))}`:''; const perUnit=Array.isArray(i.unitOptions)?i.unitOptions.map((unit,index)=>`
+  القطعة ${index+1}: ${escapeHtml(Object.entries(unit).map(([k,v])=>`${k}: ${v}`).join('، '))}`).join(''):''; return `• ${escapeHtml(i.title)} × ${i.quantity}${i.freeQty?` + ${i.freeQty} مجاناً`:''}${i.color ? ` — ${escapeHtml(i.color)}` : ''}${shared}${perUnit}: ${money(i.total)}`; }).join('\n');
   const msg = `🛍️ <b>طلب جديد ${escapeHtml(order.order_no)}</b>\n\n<b>الزبون:</b> ${escapeHtml(order.customer_name)}\n<b>الهاتف:</b> ${escapeHtml(order.phone)}\n<b>الولاية:</b> ${escapeHtml(order.wilaya_name)}\n<b>البلدية:</b> ${escapeHtml(order.commune_name)}\n<b>التوصيل:</b> ${order.delivery_type === 'home' ? 'للمنزل' : 'للمكتب'}\n\n<b>المنتجات:</b>\n${lines}\n\n<b>قيمة المنتجات:</b> ${money(order.subtotal)}\n<b>التوصيل:</b> ${money(order.shipping_cost)}\n${Number(order.discount_amount||0)>0?`<b>كود الخصم:</b> ${escapeHtml(order.promo_code||'')} · ${money(order.discount_amount)}\n`:''}<b>الإجمالي:</b> <b>${money(order.total)}</b>`;
   const keyboard = [[
     { text: '✅ تأكيد الطلب', callback_data: callbackFor(order.id,'confirmed') },
@@ -313,10 +359,21 @@ app.get('/api/health', async (_req, res) => {
   catch { json(res, { ok: false, database: 'unavailable' }, 503); }
 });
 
+app.post('/api/analytics/event', async (req,res,next)=>{
+  try {
+    const body=req.body||{},visitorId=String(body.visitorId||'').slice(0,80),eventType=String(body.eventType||'');
+    if(!/^[A-Za-z0-9_-]{8,80}$/.test(visitorId)||!['page_view','product_view'].includes(eventType))return json(res,{error:'بيانات الزيارة غير صالحة'},400);
+    const rawSource=String(body.source||'direct').toLowerCase().slice(0,120),source=/^(direct|[a-z0-9.-]{1,110})$/.test(rawSource)?rawSource:'direct';
+    let pagePath=String(body.path||'/').slice(0,240);if(!pagePath.startsWith('/')||pagePath.startsWith('//'))pagePath='/';
+    const productId=Number.isSafeInteger(Number(body.productId))&&Number(body.productId)>0?Number(body.productId):null;
+    await pool.query('INSERT INTO store_analytics_events(visitor_id,event_type,source,page_path,product_id) VALUES($1,$2,$3,$4,$5)',[visitorId,eventType,source,pagePath,productId]);
+    res.status(204).end();
+  } catch(error){next(error);}
+});
 app.get('/api/storefront', async (_req, res, next) => {
   try {
     const [p, settings] = await Promise.all([
-      pool.query('SELECT id,title,description,category,price,compare_at_price,colors,images,offers,option_groups,featured FROM products WHERE active=true ORDER BY featured DESC,created_at DESC'),
+      pool.query('SELECT id,title,description,category,price,compare_at_price,colors,images,offers,option_groups,translations,featured FROM products WHERE active=true ORDER BY featured DESC,created_at DESC'),
       pool.query("SELECT key,value FROM store_settings WHERE key IN ('hero_title','hero_subtitle','announcement_messages','hero_slides','store_name','store_description','store_logo','logo_shape','social_tiktok','social_instagram','social_facebook','social_whatsapp','product_categories')")
     ]);
     const mapped = Object.fromEntries(settings.rows.map(r=>[r.key,r.value]));
@@ -329,7 +386,7 @@ app.get('/api/storefront', async (_req, res, next) => {
 });
 app.get('/api/products/:id', async (req, res, next) => {
   try {
-    const r = await pool.query('SELECT id,title,description,category,price,compare_at_price,colors,images,offers,option_groups FROM products WHERE id=$1 AND active=true', [req.params.id]);
+    const r = await pool.query('SELECT id,title,description,category,price,compare_at_price,colors,images,offers,option_groups,translations FROM products WHERE id=$1 AND active=true', [req.params.id]);
     if (!r.rowCount) return json(res,{error:'المنتج غير موجود'},404);
     json(res,r.rows[0]);
   } catch(e){next(e);}
@@ -416,7 +473,9 @@ app.post('/api/orders', async (req,res,next)=>{
       const colors=Array.isArray(p.colors)?p.colors:[];
       const submittedOptions=line.options&&typeof line.options==='object'&&!Array.isArray(line.options)?line.options:{};
       const optionGroups=Array.isArray(p.option_groups)?p.option_groups:[];
-      const cleanOptions=cleanProductOptions(optionGroups,submittedOptions,p.title);
+      const submittedUnitOptions=Array.isArray(line.unitOptions)?line.unitOptions:null;
+      const cleanUnitOptions=optionGroups.length?cleanProductUnitOptions(optionGroups,submittedUnitOptions,calc.quantity+calc.freeQty,p.title):null;
+      const cleanOptions=optionGroups.length?{}:cleanProductOptions(optionGroups,submittedOptions,p.title);
       if (colors.length && !color) throw Object.assign(new Error(`اختر لون المنتج ${p.title}`), { status: 400 });
       if(color && !colors.some(c=>c.name===color)) throw Object.assign(new Error(`اللون المحدد غير متوفر للمنتج ${p.title}`),{status:400});
       const fulfilledQuantity = calc.quantity + calc.freeQty;
@@ -426,7 +485,7 @@ app.post('/api/orders', async (req,res,next)=>{
         p.stock = stockUpdate.rows[0].stock;
       }
       subtotal+=calc.total; freeShip ||= isFreeShipping([{product:p,quantity:calc.quantity,offerIndex}]);
-      itemSnapshots.push({productId:p.id,title:p.title,quantity:calc.quantity,totalQuantity:fulfilledQuantity,color,options:cleanOptions,unitPrice:calc.unitPrice,total:calc.total,freeQty:calc.freeQty,offerLabel:calc.offer?.label||null,offerIndex:calc.offerIndex,images:p.images||[]});
+      itemSnapshots.push({productId:p.id,title:p.title,quantity:calc.quantity,totalQuantity:fulfilledQuantity,color,options:cleanOptions,...(cleanUnitOptions?{unitOptions:cleanUnitOptions}:{}),unitPrice:calc.unitPrice,total:calc.total,freeQty:calc.freeQty,offerLabel:calc.offer?.label||null,offerIndex:calc.offerIndex,images:p.images||[]});
     }
     const specific=await client.query('SELECT home_price,office_price FROM delivery_rates WHERE wilaya_code=$1 AND commune_name=$2',[wilayaCode,communeName.trim()]);
     const general=await client.query("SELECT home_price,office_price FROM delivery_rates WHERE wilaya_code=$1 AND commune_name=''",[wilayaCode]);
@@ -544,7 +603,7 @@ function normalizeProduct(body){
   const stockRaw=body.stock===''||body.stock==null?null:Number(body.stock);
   if(stockRaw!==null&&(!Number.isSafeInteger(stockRaw)||stockRaw<0)) throw Object.assign(new Error('المخزون يجب أن يكون عدداً صحيحاً غير سالب'),{status:400});
   const colors=Array.isArray(body.colors)?body.colors.map(c=>({name:String(c.name||'').trim().slice(0,40),hex:/^#[0-9a-f]{6}$/i.test(c.hex)?c.hex:'#777777'})).filter(c=>c.name).slice(0,30):[];
-  const images=Array.isArray(body.images)?body.images.filter(x=>typeof x==='string'&&/^\/api\/media\/\d+$/.test(x)).slice(0,8):[];
+  const images=Array.isArray(body.images)?body.images.filter(x=>typeof x==='string'&&/^\/api\/media\/\d+$/.test(x)).slice(0,8):[];const translations=normalizeProductTranslations(body.translations);
   const optionGroups=normalizeOptionGroups(body.optionGroups);
   const offers=Array.isArray(body.offers)?body.offers.filter(o=>['quantity','buy_get','free_shipping'].includes(o.type)).slice(0,20).map(o=>{
     const int=(value,fallback,min=1)=>{const n=Number(value);return Number.isSafeInteger(n)&&n>=min?n:fallback;};
@@ -553,13 +612,13 @@ function normalizeProduct(body){
     if(o.type==='buy_get')return {...base,buyQty:int(o.buyQty,4),freeQty:int(o.freeQty,1)};
     return {...base,minQty:int(o.minQty,3)};
   }):[];
-  return {title,description:String(body.description||'').slice(0,5000),option_groups:optionGroups,category:String(body.category||'عام').trim().slice(0,80)||'عام',price,compare_at_price:compareRaw,stock:stockRaw,colors,images,offers,featured:Boolean(body.featured),active:body.active!==false};
+  return {title,description:String(body.description||'').slice(0,5000),translations,option_groups:optionGroups,category:String(body.category||'عام').trim().slice(0,80)||'عام',price,compare_at_price:compareRaw,stock:stockRaw,colors,images,offers,featured:Boolean(body.featured),active:body.active!==false};
 }
 app.post('/api/admin/products',adminAuth,async(req,res,next)=>{
-  try{const p=normalizeProduct(req.body);const r=await pool.query(`INSERT INTO products(title,description,category,price,compare_at_price,stock,colors,images,offers,option_groups,featured,active) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9::jsonb,$10::jsonb,$11,$12) RETURNING *`,[p.title,p.description,p.category,p.price,p.compare_at_price,p.stock,JSON.stringify(p.colors),JSON.stringify(p.images),JSON.stringify(p.offers),JSON.stringify(p.option_groups),p.featured,p.active]);json(res,r.rows[0],201);}catch(e){json(res,{error:e.status?e.message:'تعذر حفظ المنتج'},e.status||500);if(!e.status)console.error(e);}
+  try{const p=normalizeProduct(req.body);const r=await pool.query(`INSERT INTO products(title,description,category,price,compare_at_price,stock,colors,images,offers,option_groups,translations,featured,active) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9::jsonb,$10::jsonb,$11::jsonb,$12,$13) RETURNING *`,[p.title,p.description,p.category,p.price,p.compare_at_price,p.stock,JSON.stringify(p.colors),JSON.stringify(p.images),JSON.stringify(p.offers),JSON.stringify(p.option_groups),JSON.stringify(p.translations),p.featured,p.active]);json(res,r.rows[0],201);}catch(e){json(res,{error:e.status?e.message:'تعذر حفظ المنتج'},e.status||500);if(!e.status)console.error(e);}
 });
 app.put('/api/admin/products/:id',adminAuth,async(req,res,next)=>{
-  try{const p=normalizeProduct(req.body);const r=await pool.query(`UPDATE products SET title=$1,description=$2,category=$3,price=$4,compare_at_price=$5,stock=$6,colors=$7::jsonb,images=$8::jsonb,offers=$9::jsonb,option_groups=$10::jsonb,featured=$11,active=$12,updated_at=NOW() WHERE id=$13 RETURNING *`,[p.title,p.description,p.category,p.price,p.compare_at_price,p.stock,JSON.stringify(p.colors),JSON.stringify(p.images),JSON.stringify(p.offers),JSON.stringify(p.option_groups),p.featured,p.active,req.params.id]);if(!r.rowCount)return json(res,{error:'المنتج غير موجود'},404);json(res,r.rows[0]);}catch(e){json(res,{error:e.status?e.message:'تعذر تعديل المنتج'},e.status||500);if(!e.status)console.error(e);}
+  try{const p=normalizeProduct(req.body);const r=await pool.query(`UPDATE products SET title=$1,description=$2,category=$3,price=$4,compare_at_price=$5,stock=$6,colors=$7::jsonb,images=$8::jsonb,offers=$9::jsonb,option_groups=$10::jsonb,translations=$11::jsonb,featured=$12,active=$13,updated_at=NOW() WHERE id=$14 RETURNING *`,[p.title,p.description,p.category,p.price,p.compare_at_price,p.stock,JSON.stringify(p.colors),JSON.stringify(p.images),JSON.stringify(p.offers),JSON.stringify(p.option_groups),JSON.stringify(p.translations),p.featured,p.active,req.params.id]);if(!r.rowCount)return json(res,{error:'المنتج غير موجود'},404);json(res,r.rows[0]);}catch(e){json(res,{error:e.status?e.message:'تعذر تعديل المنتج'},e.status||500);if(!e.status)console.error(e);}
 });
 app.delete('/api/admin/products/:id',adminAuth,async(req,res,next)=>{try{const r=await pool.query('UPDATE products SET active=false,updated_at=NOW() WHERE id=$1 RETURNING id',[req.params.id]);if(!r.rowCount)return json(res,{error:'المنتج غير موجود'},404);json(res,{ok:true});}catch(e){next(e);}});
 app.delete('/api/admin/products/:id/permanent', adminAuth, async (req,res,next) => {
@@ -604,6 +663,13 @@ app.post('/api/admin/media',adminAuth,mediaUpload.array('images',8),async(req,re
 app.get('/api/media/:id',async(req,res,next)=>{try{const r=await pool.query('SELECT mime_type,data FROM media WHERE id=$1',[req.params.id]);if(!r.rowCount)return res.sendStatus(404);res.set('Content-Type',r.rows[0].mime_type);res.set('Cache-Control','public,max-age=31536000,immutable');res.send(r.rows[0].data);}catch(e){next(e);}});
 
 app.get('/api/admin/orders',adminAuth,async(req,res,next)=>{try{const r=await pool.query('SELECT * FROM orders ORDER BY created_at DESC LIMIT 500');json(res,r.rows);}catch(e){next(e);}});
+app.get('/api/admin/analytics',adminAuth,async(_req,res,next)=>{
+  try {
+    const totals=await pool.query(`SELECT COUNT(*) FILTER (WHERE created_at >= date_trunc('day', NOW() AT TIME ZONE 'Africa/Algiers') AT TIME ZONE 'Africa/Algiers')::int AS today_page_views,COUNT(DISTINCT visitor_id) FILTER (WHERE created_at >= date_trunc('day', NOW() AT TIME ZONE 'Africa/Algiers') AT TIME ZONE 'Africa/Algiers')::int AS today_sessions,COUNT(*) FILTER (WHERE created_at >= NOW()-INTERVAL '7 days')::int AS week_page_views,COUNT(*) FILTER (WHERE created_at >= NOW()-INTERVAL '30 days')::int AS month_page_views FROM store_analytics_events WHERE event_type='page_view'`);
+    const sources=await pool.query("SELECT source,COUNT(*)::int AS views FROM store_analytics_events WHERE event_type='page_view' AND created_at>=NOW()-INTERVAL '30 days' GROUP BY source ORDER BY views DESC LIMIT 8");
+    json(res,{...(totals.rows[0]||{}),sources:sources.rows});
+  } catch(e){next(e);}
+});
 app.get('/api/admin/dashboard-stats', adminAuth, async (_req,res,next) => {
   try {
     const r = await pool.query(`WITH bounds AS (
