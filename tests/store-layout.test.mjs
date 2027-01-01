@@ -27,8 +27,8 @@ test('admin has mobile-specific usability overrides', () => {
 
 test('storefront has an explicit device viewport and cache-busted mobile assets', () => {
   assert.match(html, /name=\"viewport\" content=\"width=device-width/);
-  assert.match(html, /styles\.css\?v=3\.1\.4/);
-  assert.match(html, /app\.js\?v=3\.1\.4/);
+  assert.match(html, /styles\.css\?v=3\.2\.0/);
+  assert.match(html, /app\.js\?v=3\.2\.0/);
   assert.match(html, /<script defer src="\/app\.js/);
   assert.match(appJs, /function getOfferPresentation\(/);
   assert.doesNotMatch(appJs, /^import /m);
