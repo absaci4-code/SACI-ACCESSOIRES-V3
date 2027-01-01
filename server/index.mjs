@@ -21,6 +21,7 @@ import { normalizeSocialLink, SOCIAL_PLATFORMS } from './social-links.mjs';
 import { parseTelegramOrderAction, applyTelegramOrderAction } from './telegram-order-actions.mjs';
 import { landingSlug, renderLandingPageHtml, normalizeLandingImages } from './landing-pages.mjs';
 import { normalizeOptionGroups, cleanProductOptions } from './product-options.mjs';
+import { normalizeCategoryCatalog, setCategoryActive, removeUnusedCategory } from './category-catalog.mjs';
 
 const app = express();
 const isProd = process.env.NODE_ENV === 'production';
@@ -308,7 +309,7 @@ async function startLocalTelegramPolling() {
 }
 
 app.get('/api/health', async (_req, res) => {
-  try { await pool.query('SELECT 1'); json(res, { ok: true, database: 'connected', appVersion: '3.3.2' }); }
+  try { await pool.query('SELECT 1'); json(res, { ok: true, database: 'connected', appVersion: '3.3.3' }); }
   catch { json(res, { ok: false, database: 'unavailable' }, 503); }
 });
 
@@ -316,10 +317,14 @@ app.get('/api/storefront', async (_req, res, next) => {
   try {
     const [p, settings] = await Promise.all([
       pool.query('SELECT id,title,description,category,price,compare_at_price,colors,images,offers,option_groups,featured FROM products WHERE active=true ORDER BY featured DESC,created_at DESC'),
-      pool.query("SELECT key,value FROM store_settings WHERE key IN ('hero_title','hero_subtitle','announcement_messages','hero_slides','store_name','store_description','store_logo','logo_shape','social_tiktok','social_instagram','social_facebook','social_whatsapp')")
+      pool.query("SELECT key,value FROM store_settings WHERE key IN ('hero_title','hero_subtitle','announcement_messages','hero_slides','store_name','store_description','store_logo','logo_shape','social_tiktok','social_instagram','social_facebook','social_whatsapp','product_categories')")
     ]);
     const mapped = Object.fromEntries(settings.rows.map(r=>[r.key,r.value]));
-    json(res, { products:p.rows, settings:mapped });
+    const usedCategories = [...new Set(p.rows.map(row => String(row.category || '').trim()).filter(Boolean))];
+    mapped.product_categories = normalizeCategoryCatalog(mapped.product_categories, usedCategories);
+    const activeCategories = new Set(mapped.product_categories.filter(item => item.active).map(item => item.name));
+    const visibleProducts = p.rows.filter(row => activeCategories.has(String(row.category || '').trim()) || !mapped.product_categories.length);
+    json(res, { products:visibleProducts, settings:mapped });
   } catch (e) { next(e); }
 });
 app.get('/api/products/:id', async (req, res, next) => {
@@ -472,6 +477,64 @@ app.post('/api/admin/logout',adminAuth,async(req,res,next)=>{
 });
 app.get('/api/admin/me',adminAuth,(req,res)=>json(res,{email:req.admin.email,csrfToken:req.admin.csrf_token}));
 
+async function readCategoryCatalog() {
+  const [saved, used] = await Promise.all([
+    pool.query("SELECT value FROM store_settings WHERE key='product_categories'"),
+    pool.query('SELECT category,COUNT(*)::int AS product_count FROM products GROUP BY category ORDER BY category')
+  ]);
+  const fallback = used.rows.map(row => row.category);
+  const categories = normalizeCategoryCatalog(saved.rows[0]?.value, fallback);
+  if (!saved.rowCount || categories.length !== (Array.isArray(saved.rows[0]?.value) ? saved.rows[0].value.length : 0)) {
+    await pool.query("INSERT INTO store_settings(key,value,updated_at) VALUES('product_categories',$1::jsonb,NOW()) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=NOW()", [JSON.stringify(categories)]);
+  }
+  const counts = new Map(used.rows.map(row => [row.category, Number(row.product_count || 0)]));
+  return categories.map(item => ({ ...item, productCount: counts.get(item.name) || 0 }));
+}
+async function saveCategoryCatalog(categories) {
+  const normalized = normalizeCategoryCatalog(categories);
+  await pool.query("INSERT INTO store_settings(key,value,updated_at) VALUES('product_categories',$1::jsonb,NOW()) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=NOW()", [JSON.stringify(normalized)]);
+  return normalized;
+}
+app.get('/api/admin/categories', adminAuth, async (_req,res,next) => {
+  try { json(res, await readCategoryCatalog()); } catch (e) { next(e); }
+});
+app.post('/api/admin/categories', adminAuth, async (req,res,next) => {
+  try {
+    const name = String(req.body?.name || '').trim().replace(/\s+/g,' ').slice(0,80);
+    if (name.length < 2) return json(res,{error:'اكتب اسماً واضحاً للتصنيف (حرفان على الأقل).'},400);
+    const categories = await readCategoryCatalog();
+    const existing = categories.find(item => item.name.toLocaleLowerCase('ar') === name.toLocaleLowerCase('ar'));
+    const next = existing
+      ? categories.map(item => item.name === existing.name ? { ...item, active:true } : item)
+      : [...categories, { name, active:true }];
+    await saveCategoryCatalog(next);
+    json(res, await readCategoryCatalog(), 201);
+  } catch (e) { next(e); }
+});
+app.patch('/api/admin/categories', adminAuth, async (req,res,next) => {
+  try {
+    const name = String(req.body?.name || '').trim();
+    if (!name || typeof req.body?.active !== 'boolean') return json(res,{error:'بيانات التصنيف غير صحيحة.'},400);
+    const categories = await readCategoryCatalog();
+    const next = setCategoryActive(categories, name, req.body.active);
+    if (!next) return json(res,{error:'التصنيف غير موجود.'},404);
+    await saveCategoryCatalog(next);
+    json(res, await readCategoryCatalog());
+  } catch (e) { next(e); }
+});
+app.delete('/api/admin/categories', adminAuth, async (req,res,next) => {
+  try {
+    const name = String(req.body?.name || '').trim();
+    if (!name) return json(res,{error:'اسم التصنيف مطلوب.'},400);
+    const usage = await pool.query('SELECT COUNT(*)::int AS count FROM products WHERE category=$1',[name]);
+    const categories = await readCategoryCatalog();
+    const next = removeUnusedCategory(categories, name, Number(usage.rows[0]?.count || 0));
+    if (!next) return json(res,{error:Number(usage.rows[0]?.count || 0)>0?'هذا التصنيف مرتبط بمنتجات. استخدم زر الإخفاء بدلاً من حذفه.':'التصنيف غير موجود.'},409);
+    await saveCategoryCatalog(next);
+    json(res, await readCategoryCatalog());
+  } catch (e) { next(e); }
+});
+
 app.get('/api/admin/products',adminAuth,async(_req,res,next)=>{try{const r=await pool.query('SELECT * FROM products ORDER BY created_at DESC');json(res,r.rows);}catch(e){next(e);}});
 function normalizeProduct(body){
   const title=String(body.title||'').trim(); const price=Number(body.price);
@@ -499,6 +562,33 @@ app.put('/api/admin/products/:id',adminAuth,async(req,res,next)=>{
   try{const p=normalizeProduct(req.body);const r=await pool.query(`UPDATE products SET title=$1,description=$2,category=$3,price=$4,compare_at_price=$5,stock=$6,colors=$7::jsonb,images=$8::jsonb,offers=$9::jsonb,option_groups=$10::jsonb,featured=$11,active=$12,updated_at=NOW() WHERE id=$13 RETURNING *`,[p.title,p.description,p.category,p.price,p.compare_at_price,p.stock,JSON.stringify(p.colors),JSON.stringify(p.images),JSON.stringify(p.offers),JSON.stringify(p.option_groups),p.featured,p.active,req.params.id]);if(!r.rowCount)return json(res,{error:'المنتج غير موجود'},404);json(res,r.rows[0]);}catch(e){json(res,{error:e.status?e.message:'تعذر تعديل المنتج'},e.status||500);if(!e.status)console.error(e);}
 });
 app.delete('/api/admin/products/:id',adminAuth,async(req,res,next)=>{try{const r=await pool.query('UPDATE products SET active=false,updated_at=NOW() WHERE id=$1 RETURNING id',[req.params.id]);if(!r.rowCount)return json(res,{error:'المنتج غير موجود'},404);json(res,{ok:true});}catch(e){next(e);}});
+app.delete('/api/admin/products/:id/permanent', adminAuth, async (req,res,next) => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const product = await client.query('SELECT id,title,images FROM products WHERE id=$1 FOR UPDATE',[req.params.id]);
+    if (!product.rowCount) { await client.query('ROLLBACK'); return json(res,{error:'المنتج غير موجود.'},404); }
+    // Keep order item snapshots and reviews for historical records. Unpublish linked landing pages
+    // before detaching the product so no public page points to a deleted product.
+    const pages = await client.query("UPDATE landing_pages SET active=false,product_id=NULL,updated_at=NOW() WHERE product_id=$1 RETURNING id",[req.params.id]);
+    const reviews = await client.query('DELETE FROM product_reviews WHERE product_id=$1 RETURNING id',[req.params.id]);
+    await client.query('DELETE FROM products WHERE id=$1',[req.params.id]);
+    let removedMedia = 0;
+    const imageUrls = Array.isArray(product.rows[0].images) ? product.rows[0].images : [];
+    for (const url of imageUrls) {
+      const match = /^\/api\/media\/(\d+)$/.exec(String(url));
+      if (!match) continue;
+      const used = await client.query(`SELECT
+        EXISTS(SELECT 1 FROM products p, jsonb_array_elements_text(COALESCE(p.images,'[]'::jsonb)) img WHERE img.value=$1) OR
+        EXISTS(SELECT 1 FROM landing_pages l WHERE l.image_url=$1 OR COALESCE(l.design->'images','[]'::jsonb) ? $1) OR
+        EXISTS(SELECT 1 FROM orders o, jsonb_array_elements(COALESCE(o.items,'[]'::jsonb)) item WHERE item->>'image'=$1) AS used`,[url]);
+      if (!used.rows[0]?.used) { const deleted = await client.query('DELETE FROM media WHERE id=$1',[match[1]]); removedMedia += deleted.rowCount; }
+    }
+    await client.query('COMMIT');
+    json(res,{ok:true,deletedProductId:Number(req.params.id),unpublishedLandingPages:pages.rowCount,deletedProductReviews:reviews.rowCount,removedUnusedMedia:removedMedia,historyPreserved:true});
+  } catch (e) { await client.query('ROLLBACK').catch(()=>{}); next(e); }
+  finally { client.release(); }
+});
 function validImageBytes(file){
   const b=file.buffer;
   if(file.mimetype==='image/jpeg')return b.length>=3&&b[0]===0xff&&b[1]===0xd8&&b[2]===0xff;
@@ -514,6 +604,46 @@ app.post('/api/admin/media',adminAuth,mediaUpload.array('images',8),async(req,re
 app.get('/api/media/:id',async(req,res,next)=>{try{const r=await pool.query('SELECT mime_type,data FROM media WHERE id=$1',[req.params.id]);if(!r.rowCount)return res.sendStatus(404);res.set('Content-Type',r.rows[0].mime_type);res.set('Cache-Control','public,max-age=31536000,immutable');res.send(r.rows[0].data);}catch(e){next(e);}});
 
 app.get('/api/admin/orders',adminAuth,async(req,res,next)=>{try{const r=await pool.query('SELECT * FROM orders ORDER BY created_at DESC LIMIT 500');json(res,r.rows);}catch(e){next(e);}});
+app.get('/api/admin/dashboard-stats', adminAuth, async (_req,res,next) => {
+  try {
+    const r = await pool.query(`WITH bounds AS (
+      SELECT
+        (date_trunc('day', NOW() AT TIME ZONE 'Africa/Algiers') AT TIME ZONE 'Africa/Algiers') AS day_start,
+        (date_trunc('week', NOW() AT TIME ZONE 'Africa/Algiers') AT TIME ZONE 'Africa/Algiers') AS week_start,
+        (date_trunc('month', NOW() AT TIME ZONE 'Africa/Algiers') AT TIME ZONE 'Africa/Algiers') AS month_start,
+        (date_trunc('year', NOW() AT TIME ZONE 'Africa/Algiers') AT TIME ZONE 'Africa/Algiers') AS year_start
+    )
+    SELECT
+      COUNT(*)::int AS total_count,
+      COUNT(*) FILTER (WHERE o.status='new')::int AS new_count,
+      COUNT(*) FILTER (WHERE o.created_at >= b.day_start)::int AS today_count,
+      COUNT(*) FILTER (WHERE o.created_at >= b.week_start)::int AS week_count,
+      COUNT(*) FILTER (WHERE o.created_at >= b.month_start)::int AS month_count,
+      COUNT(*) FILTER (WHERE o.created_at >= b.year_start)::int AS year_count,
+      COALESCE(SUM(o.total) FILTER (WHERE o.created_at >= b.day_start),0)::bigint AS today_total,
+      COALESCE(SUM(o.total) FILTER (WHERE o.created_at >= b.week_start),0)::bigint AS week_total,
+      COALESCE(SUM(o.total) FILTER (WHERE o.created_at >= b.month_start),0)::bigint AS month_total,
+      COALESCE(SUM(o.total) FILTER (WHERE o.created_at >= b.year_start),0)::bigint AS year_total
+    FROM orders o CROSS JOIN bounds b`);
+    json(res, r.rows[0] || {});
+  } catch (e) { next(e); }
+});
+app.delete('/api/admin/orders/:id', adminAuth, async (req,res,next) => {
+  try {
+    if (!/^\d+$/.test(String(req.params.id))) return json(res,{error:'رقم الطلب غير صالح.'},400);
+    const r = await pool.query('DELETE FROM orders WHERE id=$1 RETURNING id',[req.params.id]);
+    if (!r.rowCount) return json(res,{error:'الطلب غير موجود.'},404);
+    json(res,{ok:true,deleted:1});
+  } catch (e) { next(e); }
+});
+app.delete('/api/admin/orders', adminAuth, async (req,res,next) => {
+  try {
+    const ids = [...new Set((Array.isArray(req.body?.ids) ? req.body.ids : []).map(Number).filter(id => Number.isSafeInteger(id) && id > 0))];
+    if (!ids.length || ids.length > 500) return json(res,{error:'حدد من طلب واحد إلى 500 طلب لحذفها.'},400);
+    const r = await pool.query('DELETE FROM orders WHERE id=ANY($1::bigint[]) RETURNING id',[ids]);
+    json(res,{ok:true,deleted:r.rowCount});
+  } catch (e) { next(e); }
+});
 app.get('/api/admin/reviews', adminAuth, async (_req, res, next) => {
   try {
     const r = await pool.query(`SELECT r.id,r.product_id,r.customer_name,r.rating,r.comment,r.approved,r.created_at,p.title AS product_title
@@ -779,5 +909,5 @@ export { app };
 // Long polling is intentionally disabled there; Telegram callbacks must use the HTTPS webhook.
 if (!process.env.VERCEL) {
   const port=Number(process.env.PORT||3000);
-  app.listen(port,'0.0.0.0',()=>{ console.log(`SACI ACCESSOIRES V3.3.2 listening on ${port}`); void startLocalTelegramPolling(); });
+  app.listen(port,'0.0.0.0',()=>{ console.log(`SACI ACCESSOIRES V3.3.3 listening on ${port}`); void startLocalTelegramPolling(); });
 }

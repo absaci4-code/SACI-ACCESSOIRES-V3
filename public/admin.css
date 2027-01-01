@@ -42,7 +42,7 @@
 @media(max-width:980px){.landing-builder-layout{grid-template-columns:1fr}.landing-live-preview{min-height:360px}.landing-mini{max-width:480px;margin:auto}}
 @media(max-width:680px){.landing-image-chooser{grid-template-columns:repeat(3,minmax(0,1fr))}.landing-image-choice img{height:82px}.landing-page-row{align-items:flex-start;flex-direction:column}.landing-row-actions{justify-content:flex-start}.landing-row-actions button,.landing-row-actions a{font-size:10px;min-height:36px}.landing-builder-actions{display:grid;grid-template-columns:1fr}.option-form-row{grid-template-columns:1fr}.option-form-row .full{grid-column:auto}.landing-live-preview{padding:7px}.landing-mini-image{height:170px}}
 
-/* V3.3.2 — two-step phone and model merge */
+/* V3.3.3 — two-step phone and model merge */
 .phone-compatibility-card{display:grid;gap:12px;padding:14px;border:1px solid #dce8dc;border-radius:14px;background:linear-gradient(160deg,#fbfdf9,#f3f8f2)}
 .phone-picker-top{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);gap:10px}
 .phone-picker-actions{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
@@ -74,3 +74,16 @@
 @media(max-width:680px){.phone-brand-list{grid-template-columns:1fr}.phone-merge-actions{display:grid;grid-template-columns:1fr 1fr}.phone-clear-btn{grid-column:1/-1;max-width:none!important;width:100%}.phone-step-footer{align-items:stretch;flex-direction:column}.phone-step-footer button{width:100%}.landing-extra-upload{padding:15px}}
 
 [hidden]{display:none!important}
+
+
+/* SACI V3.3.3 — category visibility, safe cleanup and period dashboard */
+.category-manager-card{margin:0 0 14px;padding:18px;border:1px solid #e5dcc9;background:linear-gradient(145deg,#fffdf8,#f8f3e9)}
+.category-manager-card .panel-head{margin-bottom:12px}.category-manager-card h3{margin:4px 0;font-size:14px}.category-manager-card .muted-note{margin:5px 0 0;line-height:1.8}
+.category-create-row{display:flex;gap:9px;align-items:center;margin-bottom:12px}.category-create-row input{flex:1;min-width:0;padding:11px 12px;border:1px solid #e3d8c3;border-radius:10px;background:#fff;font:inherit;font-size:11px;outline:none}.category-create-row input:focus{border-color:#ba9551;box-shadow:0 0 0 3px #c9a44c20}
+.category-manager-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.category-manager-row{display:flex;align-items:center;justify-content:space-between;gap:9px;padding:10px 11px;border:1px solid #e9e0d0;border-radius:11px;background:#fff}.category-manager-row b{display:block;font-size:11px;color:#30291e}.category-manager-row small{display:block;margin-top:4px;font-size:8px;color:#8a8173}.category-manager-actions{display:flex;gap:5px;flex-wrap:wrap}.category-manager-actions button{border:1px solid #e8dfcf;border-radius:8px;padding:7px 9px;font-size:9px;font-weight:800;background:#fff;white-space:nowrap}.category-show-btn{color:#32734b!important;background:#eff8f0!important;border-color:#cfe5d1!important}.category-hide-btn{color:#8b6728!important;background:#fbf5e8!important;border-color:#eadbb9!important}.category-delete-btn{color:#a4483f!important;background:#fff6f3!important;border-color:#efd5cd!important}.category-delete-btn:disabled{opacity:.4;cursor:not-allowed}
+.product-hard-delete{border-color:#ebc9c0!important;background:#fff7f4!important;color:#a44439!important}
+.orders-toolbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 0 14px;border-bottom:1px solid #eee6d9;margin-bottom:10px}.orders-toolbar .check-line{font-size:10px}.orders-toolbar .muted-note{margin-inline-start:auto}.order-delete-btn{padding:6px 9px!important;font-size:8px!important}
+.period-stat{border-color:#e7d7b8;background:linear-gradient(145deg,#fffdf7,#f5eddd)}.period-stat b{color:#80602b}.period-stat small{color:#92794b}
+#page-orders .data-table td:first-child,#page-orders .data-table th:first-child{width:42px;text-align:center}#page-orders input[type=checkbox]{accent-color:#88672f;width:16px;height:16px}
+@media(max-width:980px){.category-manager-list{grid-template-columns:1fr}}
+@media(max-width:680px){.category-create-row{align-items:stretch;flex-direction:column}.category-create-row input,.category-create-row button{width:100%;min-height:43px;font-size:13px}.category-manager-row{align-items:flex-start;flex-direction:column}.category-manager-actions{width:100%}.category-manager-actions button{flex:1;min-height:38px;font-size:10px}.orders-toolbar{align-items:stretch;flex-direction:column}.orders-toolbar .muted-note{margin:0}.orders-toolbar button{width:100%;min-height:43px}.period-stat{min-height:100px}}
