@@ -148,3 +148,4 @@ CREATE TABLE IF NOT EXISTS landing_pages (
  active BOOLEAN NOT NULL DEFAULT FALSE, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS landing_pages_active_idx ON landing_pages(active,slug);
+ALTER TABLE landing_pages ADD COLUMN IF NOT EXISTS design JSONB NOT NULL DEFAULT '{}'::jsonb;

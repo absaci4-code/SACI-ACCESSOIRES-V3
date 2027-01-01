@@ -19,6 +19,8 @@ import { validateReviewInput } from './reviews.mjs';
 import { normalizeAlgerianPhone } from './phone.mjs';
 import { normalizeSocialLink, SOCIAL_PLATFORMS } from './social-links.mjs';
 import { parseTelegramOrderAction, applyTelegramOrderAction } from './telegram-order-actions.mjs';
+import { landingSlug, renderLandingPageHtml } from './landing-pages.mjs';
+import { normalizeOptionGroups, cleanProductOptions } from './product-options.mjs';
 
 const app = express();
 const isProd = process.env.NODE_ENV === 'production';
@@ -107,12 +109,21 @@ async function getSetting(key, fallback=null) {
 async function getTelegramConfig({ decryptToken = true } = {}) {
   const r = await pool.query('SELECT * FROM telegram_config WHERE id=1');
   const row = r.rows[0] || {};
-  // The admin settings screen only needs metadata. Do not decrypt secrets just to render it.
-  const token = decryptToken && row.bot_token_enc ? decryptSecret(row.bot_token_enc) : null;
-  return { ...row, token };
+  // Never rotate or overwrite the encryption key automatically. A key mismatch makes
+  // the original token unrecoverable; report this without exposing encrypted material.
+  let token = null, tokenError = null;
+  if (decryptToken && row.bot_token_enc) {
+    try { token = decryptSecret(row.bot_token_enc); }
+    catch {
+      tokenError = 'تعذر فك تشفير Bot Token المحفوظ. تحقق من أن APP_ENCRYPTION_KEY هو المفتاح الأصلي نفسه الذي استُخدم عند حفظ التوكن؛ لا تنشئ مفتاحاً جديداً ولا تحفظ توكناً جديداً قبل التأكد.';
+      console.error('[Telegram] Stored Bot Token could not be decrypted; verify the original APP_ENCRYPTION_KEY.');
+    }
+  }
+  return { ...row, token, tokenError };
 }
 async function telegramCall(method, payload={}, timeoutMs=20000) {
   const config = await getTelegramConfig();
+  if (config.tokenError) throw new Error(config.tokenError);
   if (!config.token) throw new Error('أدخل Bot Token أولاً من إعدادات Telegram.');
   const response = await fetch(`https://api.telegram.org/bot${config.token}/${method}`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload), signal: AbortSignal.timeout(timeoutMs)
@@ -131,6 +142,10 @@ function callbackFor(orderId, status) {
 function escapeHtml(s='') { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 async function notifyOrder(order) {
   const config = await getTelegramConfig();
+  if (config.tokenError) {
+    await logNotification(order.id, 'telegram-config', 'new_order', 'failed', 'تعذر فك تشفير Bot Token؛ تحقق من APP_ENCRYPTION_KEY الأصلي.');
+    return;
+  }
   if (!config.notifications_enabled || !config.token) return;
   const recipients = [...new Set([config.group_chat_id].filter(Boolean))];
   if (!recipients.length) return;
@@ -167,11 +182,22 @@ async function answerTelegramCallback(query, text, showAlert=false) {
 async function processTelegramCallbackQuery(query) {
   if (!query?.id) return;
   const config = await getTelegramConfig();
+  if (config.tokenError) {
+    await logNotification(null, 'telegram-config', 'callback_token_decrypt', 'failed', 'تعذر فك تشفير التوكن؛ يلزم استعادة APP_ENCRYPTION_KEY الأصلي.');
+    throw new Error(config.tokenError);
+  }
+  if (!config.token) throw new Error('Bot Token غير متاح؛ تحقق من إعدادات Telegram.');
+
+  // Acknowledge the button press immediately; authorization and persistence still happen below.
+  await answerTelegramCallback(query, 'تم استلام الضغط؛ جار التحقق من الصلاحيات وتحديث الطلب...');
+
   const userId = String(query.from?.id || '');
   const chatId = String(query.message?.chat?.id || '');
   const chatType = query.message?.chat?.type;
   if (!userId || chatId !== String(config.group_chat_id || '') || !['group','supergroup'].includes(chatType) || !query.message?.from?.is_bot) {
-    await answerTelegramCallback(query, 'هذه الأزرار تعمل داخل مجموعة المتجر المرتبطة فقط.', true);
+    if (chatId && ['group','supergroup'].includes(chatType)) {
+      await telegramCall('sendMessage', { chat_id: chatId, reply_to_message_id: query.message?.message_id, text: 'هذه الأزرار تعمل داخل مجموعة المتجر المرتبطة فقط.' }).catch(() => {});
+    }
     return;
   }
 
@@ -180,41 +206,38 @@ async function processTelegramCallbackQuery(query) {
     member = await telegramCall('getChatMember', { chat_id: config.group_chat_id, user_id: Number(userId) });
   } catch (error) {
     await logNotification(null, userId, 'telegram_admin_check', 'failed', error.message);
-    await answerTelegramCallback(query, 'تعذر التحقق من صلاحياتك. تأكد أن البوت مشرف في المجموعة.', true);
+    await telegramCall('sendMessage', { chat_id: chatId, reply_to_message_id: query.message.message_id, text: 'تعذر التحقق من صلاحياتك. تأكد أن البوت مشرف في المجموعة.' }).catch(() => {});
     return;
   }
   if (!isTelegramGroupAdmin(member)) {
-    await answerTelegramCallback(query, 'غير مسموح: قبول الطلبات متاح لمشرفي المجموعة فقط.', true);
+    await telegramCall('sendMessage', { chat_id: chatId, reply_to_message_id: query.message.message_id, text: 'غير مسموح: قبول الطلبات متاح لمشرفي المجموعة فقط.' }).catch(() => {});
     return;
   }
 
   const action = parseTelegramOrderAction(query.data, verifyCallback);
   if (!action) {
-    await answerTelegramCallback(query, 'زر الطلب غير صالح أو انتهت صلاحيته.', true);
+    await telegramCall('sendMessage', { chat_id: chatId, reply_to_message_id: query.message.message_id, text: 'زر الطلب غير صالح أو انتهت صلاحيته.' }).catch(() => {});
     return;
   }
 
-  // The DB is the source of truth. Only a currently open order can be changed by a Telegram button.
+  // PostgreSQL remains the source of truth; only currently open orders can be changed.
   const updated = await applyTelegramOrderAction(pool, action);
   if (!updated) {
-    await answerTelegramCallback(query, 'تم التعامل مع الطلب مسبقاً أو أنه غير موجود.');
-    try {
-      await telegramCall('editMessageReplyMarkup', {
-        chat_id: query.message.chat.id,
-        message_id: query.message.message_id,
-        reply_markup: { inline_keyboard: [] }
-      });
-    } catch {}
+    await telegramCall('editMessageReplyMarkup', {
+      chat_id: chatId,
+      message_id: query.message.message_id,
+      reply_markup: { inline_keyboard: [] }
+    }).catch(() => {});
+    await telegramCall('sendMessage', { chat_id: chatId, reply_to_message_id: query.message.message_id, text: 'تم التعامل مع هذا الطلب مسبقاً أو أنه غير موجود.' }).catch(() => {});
     return;
   }
 
   const adminName = [query.from?.first_name, query.from?.last_name].filter(Boolean).join(' ') || `ID ${userId}`;
-  await answerTelegramCallback(query, `${updated.order_no}: ${statusArabic[updated.status]}`);
   const oldText = String(query.message?.text || query.message?.caption || 'طلب SACI ACCESSOIRES');
   const newText = `${oldText}\n\n<b>حالة الطلب: ${statusArabic[updated.status]}</b>\n<b>تم التحديث بواسطة:</b> ${escapeHtml(adminName)}`;
   try {
     await telegramCall('editMessageText', {
-      chat_id: query.message.chat.id,
+      chat_id: chatId,
       message_id: query.message.message_id,
       text: newText.slice(0, 3900),
       parse_mode: 'HTML',
@@ -222,13 +245,11 @@ async function processTelegramCallbackQuery(query) {
     });
   } catch (error) {
     console.error('Telegram order message update failed:', error.message);
-    try {
-      await telegramCall('editMessageReplyMarkup', {
-        chat_id: query.message.chat.id,
-        message_id: query.message.message_id,
-        reply_markup: { inline_keyboard: [] }
-      });
-    } catch {}
+    await telegramCall('editMessageReplyMarkup', {
+      chat_id: chatId,
+      message_id: query.message.message_id,
+      reply_markup: { inline_keyboard: [] }
+    }).catch(() => {});
   }
   await logNotification(action.orderId, userId, 'order_status_callback', 'success', `${updated.status}; administrator=${member.status}`);
 }
@@ -277,7 +298,7 @@ async function startLocalTelegramPolling() {
 }
 
 app.get('/api/health', async (_req, res) => {
-  try { await pool.query('SELECT 1'); json(res, { ok: true, database: 'connected', appVersion: '3.2.0' }); }
+  try { await pool.query('SELECT 1'); json(res, { ok: true, database: 'connected', appVersion: '3.3.0' }); }
   catch { json(res, { ok: false, database: 'unavailable' }, 503); }
 });
 
@@ -380,9 +401,7 @@ app.post('/api/orders', async (req,res,next)=>{
       const colors=Array.isArray(p.colors)?p.colors:[];
       const submittedOptions=line.options&&typeof line.options==='object'&&!Array.isArray(line.options)?line.options:{};
       const optionGroups=Array.isArray(p.option_groups)?p.option_groups:[];
-      const cleanOptions={};
-      for(const group of optionGroups){const value=String(submittedOptions[group.name]||'').trim();if(group.required&&!value)throw Object.assign(new Error(`اختر ${group.name} للمنتج ${p.title}`),{status:400});if(value&&!group.values.includes(value))throw Object.assign(new Error(`الخيار ${group.name} غير صالح`),{status:400});if(value)cleanOptions[group.name]=value;}
-      if(Object.keys(submittedOptions).some(k=>!optionGroups.some(g=>g.name===k)))throw Object.assign(new Error('خيارات منتج غير صالحة'),{status:400});
+      const cleanOptions=cleanProductOptions(optionGroups,submittedOptions,p.title);
       if (colors.length && !color) throw Object.assign(new Error(`اختر لون المنتج ${p.title}`), { status: 400 });
       if(color && !colors.some(c=>c.name===color)) throw Object.assign(new Error(`اللون المحدد غير متوفر للمنتج ${p.title}`),{status:400});
       const fulfilledQuantity = calc.quantity + calc.freeQty;
@@ -453,7 +472,7 @@ function normalizeProduct(body){
   if(stockRaw!==null&&(!Number.isSafeInteger(stockRaw)||stockRaw<0)) throw Object.assign(new Error('المخزون يجب أن يكون عدداً صحيحاً غير سالب'),{status:400});
   const colors=Array.isArray(body.colors)?body.colors.map(c=>({name:String(c.name||'').trim().slice(0,40),hex:/^#[0-9a-f]{6}$/i.test(c.hex)?c.hex:'#777777'})).filter(c=>c.name).slice(0,30):[];
   const images=Array.isArray(body.images)?body.images.filter(x=>typeof x==='string'&&/^\/api\/media\/\d+$/.test(x)).slice(0,8):[];
-  const optionGroups=Array.isArray(body.optionGroups)?body.optionGroups.slice(0,20).map((g,i)=>({name:String(g.name||'').trim().slice(0,60),required:g.required!==false,values:Array.isArray(g.values)?g.values.map(v=>String(v).trim().slice(0,80)).filter(Boolean).slice(0,50):[]})).filter(g=>g.name&&g.values.length):[];
+  const optionGroups=normalizeOptionGroups(body.optionGroups);
   const offers=Array.isArray(body.offers)?body.offers.filter(o=>['quantity','buy_get','free_shipping'].includes(o.type)).slice(0,20).map(o=>{
     const int=(value,fallback,min=1)=>{const n=Number(value);return Number.isSafeInteger(n)&&n>=min?n:fallback;};
     const base={type:o.type,label:String(o.label||'').slice(0,100)};
@@ -575,13 +594,84 @@ app.post('/api/admin/promos',adminAuth,async(req,res,next)=>{try{const b=req.bod
 app.put('/api/admin/promos/:id',adminAuth,async(req,res,next)=>{try{const b=req.body||{},code=String(b.code||'').trim().toUpperCase(),type=b.discountType==='fixed'?'fixed':'percent',value=Number(b.discountValue),minimum=Number(b.minimumSubtotal||0);if(!/^[A-Z0-9_-]{3,32}$/.test(code)||!Number.isSafeInteger(value)||value<1||value>(type==='percent'?100:10000000)||!Number.isSafeInteger(minimum)||minimum<0)return json(res,{error:'بيانات الرمز غير صالحة'},400);const r=await pool.query('UPDATE promo_codes SET code=$1,description=$2,discount_type=$3,discount_value=$4,minimum_subtotal=$5,active=$6,expires_at=$7,updated_at=NOW() WHERE id=$8 RETURNING *',[code,String(b.description||'').slice(0,200),type,value,minimum,b.active!==false,b.expiresAt||null,req.params.id]);if(!r.rowCount)return json(res,{error:'الرمز غير موجود'},404);json(res,r.rows[0]);}catch(e){if(e.code==='23505')return json(res,{error:'رمز الخصم موجود مسبقاً'},409);next(e);}});
 app.delete('/api/admin/promos/:id',adminAuth,async(req,res,next)=>{try{const r=await pool.query('DELETE FROM promo_codes WHERE id=$1 RETURNING id',[req.params.id]);if(!r.rowCount)return json(res,{error:'الرمز غير موجود'},404);json(res,{ok:true});}catch(e){next(e);}});
 app.post('/api/promo/validate',async(req,res,next)=>{try{const code=String(req.body?.code||'').trim().toUpperCase(),subtotal=Number(req.body?.subtotal);if(!code||!Number.isSafeInteger(subtotal)||subtotal<0)return json(res,{error:'أدخل رمزاً ومجموعاً صحيحاً'},400);const r=await pool.query("SELECT * FROM promo_codes WHERE code=$1 AND active=TRUE AND (starts_at IS NULL OR starts_at<=NOW()) AND (expires_at IS NULL OR expires_at>=NOW())",[code]);if(!r.rowCount)return json(res,{error:'رمز الخصم غير صالح أو منتهي الصلاحية'},404);const p=r.rows[0];if(subtotal<Number(p.minimum_subtotal))return json(res,{error:`الحد الأدنى ${money(p.minimum_subtotal)}`},400);const discount=p.discount_type==='percent'?Math.floor(subtotal*Math.min(100,Number(p.discount_value))/100):Math.min(subtotal,Number(p.discount_value));json(res,{ok:true,code:p.code,discount,description:p.description});}catch(e){next(e);}});
-// Landing pages can only be edited by authenticated admins; only active pages are public.
-app.get('/api/admin/landings',adminAuth,async(_req,res,next)=>{try{const r=await pool.query('SELECT * FROM landing_pages ORDER BY updated_at DESC');json(res,r.rows);}catch(e){next(e);}});
+// Landing pages: legacy CRUD remains available, while the guided builder stores a design
+// object and derives the slug, imagery, options, colors and offers from the linked product.
+app.get('/api/admin/landings',adminAuth,async(_req,res,next)=>{try{const r=await pool.query('SELECT l.*,p.title AS product_title FROM landing_pages l LEFT JOIN products p ON p.id=l.product_id ORDER BY l.updated_at DESC');json(res,r.rows);}catch(e){next(e);}});
+
+function cleanLandingDesign(body={}) {
+  const source=body.design&&typeof body.design==='object'?body.design:body;
+  const template=['premium','editorial','minimal'].includes(String(source.template))?String(source.template):'premium';
+  const accent=/^#[0-9a-f]{6}$/i.test(String(source.accent||''))?String(source.accent):'#c9a44c';
+  const images=Array.isArray(source.images)?source.images.filter(x=>typeof x==='string'&&(/^\/api\/media\/\d+$/.test(x)||/^https:\/\//i.test(x))).slice(0,8):[];
+  return {template,accent,images};
+}
+
+async function buildLandingRecord(body, existingId=null) {
+  const b=body||{}, productId=Number(b.productId);
+  if(!Number.isSafeInteger(productId)||productId<=0)throw Object.assign(new Error('اختر منتجاً من قائمة المنتجات أولاً.'),{status:400});
+  const productResult=await pool.query('SELECT id,title,description,images FROM products WHERE id=$1 AND active=true',[productId]);
+  if(!productResult.rowCount)throw Object.assign(new Error('المنتج المحدد غير متاح أو تم إخفاؤه.'),{status:404});
+  const product=productResult.rows[0];
+  const title=String(b.title||product.title).trim().slice(0,180);
+  if(!title)throw Object.assign(new Error('اسم صفحة الهبوط غير صالح.'),{status:400});
+  const headline=String(b.headline||title).trim().slice(0,240);
+  const description=String(b.description||product.description||'اكتشف المنتج واطلبه مباشرة من SACI ACCESSOIRES.').trim().slice(0,3000);
+  const highlights=Array.isArray(b.highlights)?b.highlights.map(x=>String(x).trim().slice(0,160)).filter(Boolean).slice(0,12):[];
+  const design=cleanLandingDesign(b);
+  const validProductImages=Array.isArray(product.images)?product.images:[];
+  design.images=design.images.filter(x=>validProductImages.includes(x));
+  if(!design.images.length)design.images=validProductImages.slice(0,8);
+  const ctaText=String(b.ctaText||'اطلب الآن').trim().slice(0,80)||'اطلب الآن';
+  let slug=String(b.slug||'').trim().toLowerCase();
+  if(!slug&&existingId){const old=await pool.query('SELECT slug FROM landing_pages WHERE id=$1',[existingId]);slug=old.rows[0]?.slug||'';}
+  if(!slug){
+    const base=landingSlug(title,productId);
+    slug=base;
+    let suffix=2;
+    while(true){const conflict=await pool.query('SELECT id FROM landing_pages WHERE slug=$1 AND ($2::bigint IS NULL OR id<>$2)',[slug,existingId]);if(!conflict.rowCount)break;slug=`${base}-${suffix++}`;}
+  }
+  if(!/^[a-z0-9-]{3,80}$/.test(slug))throw Object.assign(new Error('رابط الصفحة التلقائي غير صالح. عدّل عنوان المنتج أو جرّب مرة أخرى.'),{status:400});
+  return {slug,title,headline,description,highlights,productId,ctaText,design,active:b.active===true};
+}
+
+app.post('/api/admin/landing-builder',adminAuth,async(req,res,next)=>{try{
+  const l=await buildLandingRecord(req.body);
+  const r=await pool.query(`INSERT INTO landing_pages(slug,title,headline,description,image_url,highlights,product_id,cta_text,active,design)
+    VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10::jsonb) RETURNING *`,
+    [l.slug,l.title,l.headline,l.description,l.design.images[0]||'',JSON.stringify(l.highlights),l.productId,l.ctaText,l.active,JSON.stringify(l.design)]);
+  json(res,r.rows[0],201);
+}catch(e){if(e.code==='23505')return json(res,{error:'تعذر إنشاء رابط تلقائي فريد؛ أعد المحاولة.'},409);if(e.status)return json(res,{error:e.message},e.status);next(e);}});
+
+app.put('/api/admin/landing-builder/:id',adminAuth,async(req,res,next)=>{try{
+  const l=await buildLandingRecord(req.body,req.params.id);
+  const r=await pool.query(`UPDATE landing_pages SET slug=$1,title=$2,headline=$3,description=$4,image_url=$5,highlights=$6::jsonb,product_id=$7,cta_text=$8,active=$9,design=$10::jsonb,updated_at=NOW() WHERE id=$11 RETURNING *`,
+    [l.slug,l.title,l.headline,l.description,l.design.images[0]||'',JSON.stringify(l.highlights),l.productId,l.ctaText,l.active,JSON.stringify(l.design),req.params.id]);
+  if(!r.rowCount)return json(res,{error:'صفحة الهبوط غير موجودة.'},404);
+  json(res,r.rows[0]);
+}catch(e){if(e.code==='23505')return json(res,{error:'رابط الصفحة مستخدم بالفعل.'},409);if(e.status)return json(res,{error:e.message},e.status);next(e);}});
+
+app.get('/admin/landing-preview/:id',adminAuth,async(req,res,next)=>{try{
+  const r=await pool.query(`SELECT l.*,p.id AS linked_product_id,p.title AS p_title,p.description AS p_description,p.price AS p_price,p.compare_at_price AS p_compare_at_price,p.category AS p_category,p.images AS p_images,p.colors AS p_colors,p.offers AS p_offers,p.option_groups AS p_option_groups
+    FROM landing_pages l LEFT JOIN products p ON p.id=l.product_id WHERE l.id=$1`,[req.params.id]);
+  if(!r.rowCount)return res.sendStatus(404);
+  const row=r.rows[0],product=row.linked_product_id?{id:row.linked_product_id,title:row.p_title,description:row.p_description,price:row.p_price,compare_at_price:row.p_compare_at_price,category:row.p_category,images:row.p_images,colors:row.p_colors,offers:row.p_offers,option_groups:row.p_option_groups}:null;
+  res.setHeader('Content-Security-Policy', "default-src 'self'; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; style-src-attr 'unsafe-inline'; script-src 'self'; base-uri 'self'; frame-ancestors 'none'");
+  return res.type('html').send(renderLandingPageHtml(row,product,{baseUrl:siteBase(),preview:!row.active}));
+}catch(e){next(e);}});
+
+// Legacy endpoints remain for older landing links and external integrations.
 app.post('/api/admin/landings',adminAuth,async(req,res,next)=>{try{const b=req.body||{},slug=String(b.slug||'').trim().toLowerCase();if(!/^[a-z0-9-]{3,80}$/.test(slug)||!String(b.title||'').trim())return json(res,{error:'أدخل عنواناً ورابطاً إنجليزياً صالحاً (حروف وأرقام وشرطة)'},400);const highlights=Array.isArray(b.highlights)?b.highlights.map(x=>String(x).slice(0,160)).slice(0,12):[];const r=await pool.query('INSERT INTO landing_pages(slug,title,headline,description,image_url,highlights,product_id,cta_text,active) VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9) RETURNING *',[slug,String(b.title).slice(0,180),String(b.headline||'').slice(0,240),String(b.description||'').slice(0,3000),String(b.imageUrl||'').slice(0,500),JSON.stringify(highlights),b.productId||null,String(b.ctaText||'اطلب الآن').slice(0,80),b.active===true]);json(res,r.rows[0],201);}catch(e){if(e.code==='23505')return json(res,{error:'الرابط مستخدم مسبقاً'},409);next(e);}});
 app.put('/api/admin/landings/:id',adminAuth,async(req,res,next)=>{try{const b=req.body||{},slug=String(b.slug||'').trim().toLowerCase();if(!/^[a-z0-9-]{3,80}$/.test(slug)||!String(b.title||'').trim())return json(res,{error:'بيانات صفحة الهبوط غير صالحة'},400);const highlights=Array.isArray(b.highlights)?b.highlights.map(x=>String(x).slice(0,160)).slice(0,12):[];const r=await pool.query('UPDATE landing_pages SET slug=$1,title=$2,headline=$3,description=$4,image_url=$5,highlights=$6::jsonb,product_id=$7,cta_text=$8,active=$9,updated_at=NOW() WHERE id=$10 RETURNING *',[slug,String(b.title).slice(0,180),String(b.headline||'').slice(0,240),String(b.description||'').slice(0,3000),String(b.imageUrl||'').slice(0,500),JSON.stringify(highlights),b.productId||null,String(b.ctaText||'اطلب الآن').slice(0,80),b.active===true,req.params.id]);if(!r.rowCount)return json(res,{error:'الصفحة غير موجودة'},404);json(res,r.rows[0]);}catch(e){if(e.code==='23505')return json(res,{error:'الرابط مستخدم مسبقاً'},409);next(e);}});
 app.delete('/api/admin/landings/:id',adminAuth,async(req,res,next)=>{try{const r=await pool.query('DELETE FROM landing_pages WHERE id=$1 RETURNING id',[req.params.id]);if(!r.rowCount)return json(res,{error:'الصفحة غير موجودة'},404);json(res,{ok:true});}catch(e){next(e);}});
 app.get('/api/landing/:slug',async(req,res,next)=>{try{const r=await pool.query('SELECT l.*,p.title AS product_title FROM landing_pages l LEFT JOIN products p ON p.id=l.product_id AND p.active=TRUE WHERE l.slug=$1 AND l.active=TRUE',[req.params.slug]);if(!r.rowCount)return json(res,{error:'الصفحة غير موجودة'},404);json(res,r.rows[0]);}catch(e){next(e);}});
-app.get('/landing/:slug',async(req,res,next)=>{try{const r=await pool.query('SELECT * FROM landing_pages WHERE slug=$1 AND active=TRUE',[req.params.slug]);if(!r.rowCount)return res.sendStatus(404);const l=r.rows[0],title=escapeHtml(l.title),headline=escapeHtml(l.headline||l.title),desc=escapeHtml(l.description||l.headline||l.title).slice(0,300),canonical=`${siteBase()}/landing/${l.slug}`,image=l.image_url?`<img class="hero" src="${escapeHtml(l.image_url)}" alt="${title}">`:'';const highlights=Array.isArray(l.highlights)?l.highlights:[];const cta=l.product_id?`/product/${l.product_id}`:'/';const html=`<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title} | SACI ACCESSOIRES</title><meta name="description" content="${desc}"><link rel="canonical" href="${canonical}"><meta property="og:type" content="website"><meta property="og:title" content="${title}"><meta property="og:description" content="${desc}"><meta property="og:url" content="${canonical}">${l.image_url?`<meta property="og:image" content="${escapeHtml(l.image_url)}">`:''}<style>*{box-sizing:border-box}body{margin:0;background:#101512;color:#f7f2e8;font-family:Arial,sans-serif}.wrap{max-width:850px;margin:40px auto;padding:24px}.card{background:#1a211d;border:1px solid #b9964b;border-radius:22px;padding:28px;text-align:center}.hero{max-width:100%;max-height:460px;object-fit:contain;border-radius:16px;margin:8px auto 24px}h1{color:#d4b15f;font-size:clamp(28px,5vw,48px)}p{line-height:1.9;color:#e4e0d7}.points{list-style:none;padding:0}.points li{padding:10px;border-bottom:1px solid #39423b}.cta{display:inline-block;background:#c9a44c;color:#171a15;text-decoration:none;font-weight:bold;padding:15px 30px;border-radius:12px;margin-top:20px}</style></head><body><main class="wrap"><article class="card"><b>SACI ACCESSOIRES</b>${image}<h1>${headline}</h1><p>${desc}</p>${highlights.length?`<ul class="points">${highlights.map(x=>`<li>${escapeHtml(x)}</li>`).join('')}</ul>`:''}<a class="cta" href="${cta}">${escapeHtml(l.cta_text||'اطلب الآن')}</a></article></main></body></html>`;res.type('html').send(html);}catch(e){next(e);}});
+app.get('/landing/:slug',async(req,res,next)=>{try{
+  const r=await pool.query(`SELECT l.*,p.id AS linked_product_id,p.title AS p_title,p.description AS p_description,p.price AS p_price,p.compare_at_price AS p_compare_at_price,p.category AS p_category,p.images AS p_images,p.colors AS p_colors,p.offers AS p_offers,p.option_groups AS p_option_groups
+    FROM landing_pages l LEFT JOIN products p ON p.id=l.product_id AND p.active=TRUE WHERE l.slug=$1 AND l.active=TRUE`,[req.params.slug]);
+  if(!r.rowCount)return res.sendStatus(404);
+  const row=r.rows[0],product=row.linked_product_id?{id:row.linked_product_id,title:row.p_title,description:row.p_description,price:row.p_price,compare_at_price:row.p_compare_at_price,category:row.p_category,images:row.p_images,colors:row.p_colors,offers:row.p_offers,option_groups:row.p_option_groups}:null;
+  res.setHeader('Content-Security-Policy', "default-src 'self'; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; style-src-attr 'unsafe-inline'; script-src 'self'; base-uri 'self'; frame-ancestors 'none'");
+  return res.type('html').send(renderLandingPageHtml(row,product,{baseUrl:siteBase()}));
+}catch(e){next(e);}});
 
 app.get('/api/admin/settings',adminAuth,async(_req,res,next)=>{try{const r=await pool.query('SELECT key,value FROM store_settings');json(res,Object.fromEntries(r.rows.map(x=>[x.key,x.value])));}catch(e){next(e);}});
 app.put('/api/admin/settings',adminAuth,async(req,res,next)=>{try{
@@ -612,5 +702,5 @@ export { app };
 // Long polling is intentionally disabled there; Telegram callbacks must use the HTTPS webhook.
 if (!process.env.VERCEL) {
   const port=Number(process.env.PORT||3000);
-  app.listen(port,'0.0.0.0',()=>{ console.log(`SACI ACCESSOIRES V3.2.0 listening on ${port}`); void startLocalTelegramPolling(); });
+  app.listen(port,'0.0.0.0',()=>{ console.log(`SACI ACCESSOIRES V3.3.0 listening on ${port}`); void startLocalTelegramPolling(); });
 }
