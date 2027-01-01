@@ -21,14 +21,15 @@ test('store has dedicated safe-area mobile modal rules', () => {
 
 test('admin has mobile-specific usability overrides', () => {
   assert.match(adminCss, /3\.0\.2 — mobile admin usability/);
+  assert.match(adminCss, /V3\.3\.1 — visual phone compatibility picker/);
   assert.match(adminCss, /\.table-wrap\{max-width:100%;overflow-x:auto/);
 });
 
 
 test('storefront has an explicit device viewport and cache-busted mobile assets', () => {
   assert.match(html, /name=\"viewport\" content=\"width=device-width/);
-  assert.match(html, /styles\.css\?v=3\.3\.0/);
-  assert.match(html, /app\.js\?v=3\.3\.0/);
+  assert.match(html, /styles\.css\?v=3\.3\.1/);
+  assert.match(html, /app\.js\?v=3\.3\.1/);
   assert.match(html, /<script defer src="\/app\.js/);
   assert.match(appJs, /function getOfferPresentation\(/);
   assert.doesNotMatch(appJs, /^import /m);

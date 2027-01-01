@@ -19,3 +19,10 @@ export function telegramConfigDatabaseError(code) {
   }
   return { status: 500, message: 'تعذر حفظ إعدادات Telegram في قاعدة البيانات. شغّل npm.cmd run diagnose:telegram وانسخ النتيجة دون مشاركة أي أسرار.' };
 }
+
+export function describeTelegramTokenState({ tokenSaved = false, tokenReadable = false, encryptionKeyReady = false } = {}) {
+  if (!encryptionKeyReady) return { state: 'key_invalid', needsReentry: false, message: 'APP_ENCRYPTION_KEY غير مضبوط أو غير صالح في بيئة الخادم. استعد المفتاح الصحيح في إعدادات الاستضافة قبل حفظ التوكن.' };
+  if (!tokenSaved) return { state: 'missing', needsReentry: true, message: 'لم يتم حفظ Bot Token بعد. أدخل التوكن من BotFather واحفظه.' };
+  if (tokenReadable) return { state: 'ready', needsReentry: false, message: 'التوكن محفوظ ويمكن فك تشفيره بالمفتاح الحالي.' };
+  return { state: 'unreadable', needsReentry: true, message: 'التوكن القديم غير قابل لفك التشفير بالمفتاح الحالي. أدخل Bot Token الصحيح من BotFather واحفظه من جديد؛ لا تغيّر APP_ENCRYPTION_KEY.' };
+}

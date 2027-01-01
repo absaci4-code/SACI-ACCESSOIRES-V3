@@ -1,5 +1,5 @@
 const $=(s,root=document)=>root.querySelector(s), $$=(s,root=document)=>[...root.querySelectorAll(s)];
-const admin={csrf:'',email:'',products:[],orders:[],wilayas:[],rates:[],colors:[],existingImages:[],newFiles:[],offers:[],editingId:null,activePage:'overview',ordersLoading:false,landingProducts:[],landingPages:[],landingEditingId:null,landingProductImages:[],optionGroups:[]};
+const admin={csrf:'',email:'',products:[],orders:[],wilayas:[],rates:[],colors:[],existingImages:[],newFiles:[],offers:[],editingId:null,activePage:'overview',ordersLoading:false,landingProducts:[],landingPages:[],landingEditingId:null,landingProductImages:[],optionGroups:[],phoneModelsByBrand:{},activePhoneBrand:''};
 const money=n=>`${Number(n||0).toLocaleString('ar-DZ')} دج`;
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function api(url,opts={}){const headers={...(opts.headers||{})};if(opts.body&&!(opts.body instanceof FormData))headers['content-type']='application/json';if(!['GET','HEAD'].includes((opts.method||'GET').toUpperCase()))headers['x-csrf-token']=admin.csrf;let r;try{r=await fetch(url,{...opts,credentials:'same-origin',headers})}catch(err){console.error('[Admin API network error]',url,err);throw new Error('Network request failed: '+url)}const data=await r.json().catch(()=>({}));if(r.status===401&&url!=='/api/admin/login'){showLogin();throw new Error('Session expired. Please sign in again.')}if(!r.ok){console.error('[Admin API error]',r.status,url,data);throw new Error((data.error||'Request failed')+' (HTTP '+r.status+' - '+url+')')}return data}
@@ -37,14 +37,98 @@ function renderOptionGroups(){
   parent.innerHTML='<option value="">اختر المجموعة الأساسية</option>'+parents.map(g=>`<option value="${esc(g.name)}">${esc(g.name)}</option>`).join('');
 }
 function optionValuesFromText(value){return String(value||'').split(/[\n,،|]+/).map(x=>x.trim()).filter(Boolean).slice(0,50)}
+const PHONE_BRAND_GROUP='نوع الهاتف',PHONE_MODEL_GROUP='موديل الهاتف';
+function phoneCatalog(){return window.SACI_PHONE_CATALOG||{}}
+function renderPhoneBrands(){
+  const select=$('#phoneBrandSelect');if(!select)return;
+  const brands=Object.keys(phoneCatalog());
+  if(!admin.activePhoneBrand||!brands.includes(admin.activePhoneBrand))admin.activePhoneBrand=brands[0]||'';
+  select.innerHTML=brands.map(brand=>`<option value="${esc(brand)}">${esc(brand)}</option>`).join('');
+  select.value=admin.activePhoneBrand;
+  renderPhoneModelList();
+}
+function renderPhoneModelList(){
+  const host=$('#phoneModelList');if(!host)return;
+  const brand=admin.activePhoneBrand,query=($('#phoneModelSearch')?.value||'').trim().toLowerCase();
+  const models=phoneCatalog()[brand]||[],selected=admin.phoneModelsByBrand[brand]||[];
+  const shown=models.filter(model=>!query||model.toLowerCase().includes(query));
+  host.innerHTML=shown.length?shown.map(model=>`<label class="phone-model-choice"><input type="checkbox" data-phone-model="${esc(model)}" ${selected.includes(model)?'checked':''}><span>${esc(model)}</span></label>`).join(''):'<div class="empty-small">لا توجد موديلات مطابقة. يمكنك إضافة موديل يدوياً أسفل القائمة.</div>';
+  $('#selectVisiblePhoneModels')?.toggleAttribute('disabled',!shown.length);
+}
+function renderSelectedPhoneSummary(){
+  const host=$('#phoneSelectedSummary');if(!host)return;
+  const chosen=Object.entries(admin.phoneModelsByBrand).flatMap(([brand,models])=>models.map(model=>({brand,model})));
+  host.innerHTML=chosen.length?`<b>الموديلات المختارة (${chosen.length})</b><div class="phone-selected-chips">${chosen.map((item,index)=>`<span class="phone-selected-chip">${esc(item.brand)} · ${esc(item.model)} <button type="button" data-remove-phone-model="${index}" aria-label="إزالة">×</button></span>`).join('')}</div>`:'<div class="empty-small">لم تختر أي موديل بعد. اختر الشركة ثم ضع علامة على الموديلات المتوفرة لديك.</div>';
+}
+function resetPhoneSelection(){admin.phoneModelsByBrand={};admin.activePhoneBrand=Object.keys(phoneCatalog())[0]||'';if($('#phoneModelSearch'))$('#phoneModelSearch').value='';renderPhoneBrands();renderSelectedPhoneSummary()}
+function loadPhoneSelectionFromGroups(){
+  admin.phoneModelsByBrand={};
+  const brandGroup=admin.optionGroups.find(group=>group.name===PHONE_BRAND_GROUP);
+  const modelGroup=admin.optionGroups.find(group=>group.name===PHONE_MODEL_GROUP&&group.dependsOn===PHONE_BRAND_GROUP);
+  if(brandGroup&&modelGroup){
+    for(const brand of brandGroup.values||[]){
+      const models=[...(modelGroup.optionsByParent?.[brand]||[])];
+      if(models.length){admin.phoneModelsByBrand[brand]=models;phoneCatalog()[brand]=[...new Set([...(phoneCatalog()[brand]||[]),...models])];}
+    }
+    admin.activePhoneBrand=(brandGroup.values||[])[0]||Object.keys(phoneCatalog())[0]||'';
+  } else admin.activePhoneBrand=Object.keys(phoneCatalog())[0]||'';
+  if($('#phoneModelSearch'))$('#phoneModelSearch').value='';renderPhoneBrands();renderSelectedPhoneSummary();
+}
+$('#phoneBrandSelect')?.addEventListener('change',e=>{admin.activePhoneBrand=e.target.value;renderPhoneModelList()});
+$('#phoneModelSearch')?.addEventListener('input',renderPhoneModelList);
+$('#phoneModelList')?.addEventListener('change',e=>{
+  const input=e.target.closest('[data-phone-model]');if(!input)return;
+  const brand=admin.activePhoneBrand,model=input.dataset.phoneModel;
+  admin.phoneModelsByBrand[brand] ||= [];
+  if(input.checked&&!admin.phoneModelsByBrand[brand].includes(model))admin.phoneModelsByBrand[brand].push(model);
+  if(!input.checked)admin.phoneModelsByBrand[brand]=admin.phoneModelsByBrand[brand].filter(value=>value!==model);
+  if(!admin.phoneModelsByBrand[brand].length)delete admin.phoneModelsByBrand[brand];
+  renderSelectedPhoneSummary();
+});
+$('#selectVisiblePhoneModels')?.addEventListener('click',()=>{
+  const brand=admin.activePhoneBrand,visible=$$('#phoneModelList [data-phone-model]').map(input=>input.dataset.phoneModel);
+  admin.phoneModelsByBrand[brand] ||= [];
+  admin.phoneModelsByBrand[brand]=[...new Set([...admin.phoneModelsByBrand[brand],...visible])];
+  renderPhoneModelList();renderSelectedPhoneSummary();
+});
+$('#phoneSelectedSummary')?.addEventListener('click',e=>{
+  const button=e.target.closest('[data-remove-phone-model]');if(!button)return;
+  const chosen=Object.entries(admin.phoneModelsByBrand).flatMap(([brand,models])=>models.map(model=>({brand,model})));
+  const item=chosen[Number(button.dataset.removePhoneModel)];if(!item)return;
+  admin.phoneModelsByBrand[item.brand]=(admin.phoneModelsByBrand[item.brand]||[]).filter(model=>model!==item.model);
+  if(!admin.phoneModelsByBrand[item.brand].length)delete admin.phoneModelsByBrand[item.brand];
+  renderPhoneModelList();renderSelectedPhoneSummary();
+});
+$('#addCustomPhoneModel')?.addEventListener('click',()=>{
+  const model=$('#customPhoneModel').value.trim(),brand=admin.activePhoneBrand;
+  if(!brand||!model)return toast('اختر الشركة واكتب اسم الموديل أولاً.');
+  const models=phoneCatalog()[brand]||(phoneCatalog()[brand]=[]);
+  const existing=models.find(item=>item.toLowerCase()===model.toLowerCase());
+  const finalModel=existing||model;
+  if(!existing)models.push(model);
+  admin.phoneModelsByBrand[brand] ||= [];
+  if(!admin.phoneModelsByBrand[brand].includes(finalModel))admin.phoneModelsByBrand[brand].push(finalModel);
+  $('#customPhoneModel').value='';renderPhoneModelList();renderSelectedPhoneSummary();toast('تمت إضافة الموديل إلى الاختيارات.');
+});
+$('#applyPhoneOptions')?.addEventListener('click',()=>{
+  const entries=Object.entries(admin.phoneModelsByBrand).map(([brand,models])=>[brand,[...new Set(models)]]).filter(([,models])=>models.length);
+  if(!entries.length)return toast('اختر شركة واحدة وموديلًا واحداً على الأقل.');
+  const replaced=new Set([PHONE_BRAND_GROUP,PHONE_MODEL_GROUP]);
+  admin.optionGroups=admin.optionGroups.filter(group=>!replaced.has(group.name)&&!replaced.has(group.dependsOn));
+  admin.optionGroups.push(
+    {name:PHONE_BRAND_GROUP,required:true,values:entries.map(([brand])=>brand)},
+    {name:PHONE_MODEL_GROUP,required:true,values:[],dependsOn:PHONE_BRAND_GROUP,optionsByParent:Object.fromEntries(entries)}
+  );
+  renderOptionGroups();toast(`تم تجهيز ${entries.length} شركات و${entries.reduce((total,[,models])=>total+models.length,0)} موديلات لهذا المنتج.`);
+});
 $('#addOptionGroup')?.addEventListener('click',()=>{const name=$('#optionGroupName').value.trim(),values=optionValuesFromText($('#optionGroupValues').value);if(!name||!values.length)return toast('أدخل اسم الاختيار وقيمة واحدة على الأقل.');if(admin.optionGroups.some(g=>g.name===name))return toast('اسم الاختيار موجود بالفعل.');admin.optionGroups.push({name,required:$('#optionGroupRequired').checked,values});$('#optionGroupName').value='';$('#optionGroupValues').value='';renderOptionGroups()});
 $('#addDependentOption')?.addEventListener('click',()=>{const name=$('#optionChildName').value.trim(),dependsOn=$('#optionParentGroup').value,mapText=$('#optionChildMap').value;const optionsByParent={};for(const line of mapText.split('\n')){const at=line.indexOf(':');if(at<1)continue;const key=line.slice(0,at).trim(),values=optionValuesFromText(line.slice(at+1));if(key&&values.length)optionsByParent[key]=values;}if(!name||!dependsOn||!Object.keys(optionsByParent).length)return toast('أدخل اسم الموديل والمجموعة الأساسية وقائمة الطرازات لكل قيمة.');if(admin.optionGroups.some(g=>g.name===name))return toast('اسم الاختيار موجود بالفعل.');const parent=admin.optionGroups.find(g=>g.name===dependsOn);const unknown=Object.keys(optionsByParent).filter(k=>!(parent?.values||[]).includes(k));if(unknown.length)return toast(`القيم التالية غير موجودة في ${dependsOn}: ${unknown.join('، ')}`);admin.optionGroups.push({name,required:$('#optionChildRequired').checked,values:[],dependsOn,optionsByParent});$('#optionChildName').value='';$('#optionChildMap').value='';renderOptionGroups()});
 $('#optionGroupList')?.addEventListener('click',e=>{const b=e.target.closest('[data-remove-option-group]');if(!b)return;const index=Number(b.dataset.removeOptionGroup),name=admin.optionGroups[index]?.name;admin.optionGroups.splice(index,1);admin.optionGroups=admin.optionGroups.filter(g=>g.dependsOn!==name);renderOptionGroups()});
 
-function resetProductForm(){admin.editingId=null;admin.colors=[];admin.existingImages=[];admin.newFiles=[];admin.offers=[];$('#productForm').reset();admin.optionGroups=[];renderOptionGroups();$('input[name="productId"]').value='';$('input[name="category"]').value='عام';$('input[name="active"]').checked=true;$('#productFormTitle').textContent='منتج جديد';$('#saveProductBtn').innerHTML='حفظ المنتج <span>✓</span>';$('#productFormMessage').textContent='';renderChosenColors();renderImages();renderOffers()}
+function resetProductForm(){admin.editingId=null;admin.colors=[];admin.existingImages=[];admin.newFiles=[];admin.offers=[];$('#productForm').reset();admin.optionGroups=[];resetPhoneSelection();renderOptionGroups();$('input[name="productId"]').value='';$('input[name="category"]').value='عام';$('input[name="active"]').checked=true;$('#productFormTitle').textContent='منتج جديد';$('#saveProductBtn').innerHTML='حفظ المنتج <span>✓</span>';$('#productFormMessage').textContent='';renderChosenColors();renderImages();renderOffers()}
 $('#newProductBtn').addEventListener('click',()=>{resetProductForm();document.querySelector('.product-editor').scrollIntoView({behavior:'smooth',block:'start'})});
 async function loadProducts(){try{admin.products=await api('/api/admin/products');const categories=[...new Set(admin.products.map(p=>String(p.category||'').trim()).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'ar'));$('#savedCategories').innerHTML=categories.map(c=>`<option value="${esc(c)}"></option>`).join('');$('#productCount').textContent=admin.products.length;$('#adminProductList').innerHTML=admin.products.length?admin.products.map(p=>`<div class="admin-product-row"><img src="${esc(p.images?.[0]||'')}" alt=""><div><b>${esc(p.title)}</b><small>${money(p.price)} · ${p.active?'نشط':'مخفي'}</small></div><div class="row-actions"><button data-edit-product="${p.id}">تعديل</button>${p.active?`<button data-disable-product="${p.id}">إخفاء</button>`:''}</div></div>`).join(''):'<div class="muted-note">لا توجد منتجات بعد. أضف أول منتج.</div>';}catch(e){toast(e.message)}}
-$('#adminProductList').addEventListener('click',async e=>{const edit=e.target.closest('[data-edit-product]'),disable=e.target.closest('[data-disable-product]');if(edit){const p=admin.products.find(x=>String(x.id)===edit.dataset.editProduct);if(!p)return;resetProductForm();admin.editingId=p.id;$('input[name="productId"]').value=p.id;$('input[name="title"]').value=p.title;$('input[name="category"]').value=p.category;$('input[name="price"]').value=p.price;$('input[name="compareAtPrice"]').value=p.compare_at_price??'';$('input[name="stock"]').value=p.stock??'';$('textarea[name="description"]').value=p.description||'';$('input[name="featured"]').checked=p.featured;$('input[name="active"]').checked=p.active;admin.colors=p.colors||[];admin.existingImages=p.images||[];admin.offers=p.offers||[];admin.optionGroups=Array.isArray(p.option_groups)?JSON.parse(JSON.stringify(p.option_groups)):[];renderOptionGroups();renderChosenColors();renderImages();renderOffers();$('#productFormTitle').textContent='تعديل: '+p.title;$('#saveProductBtn').innerHTML='حفظ التعديلات <span>✓</span>';document.querySelector('.product-editor').scrollIntoView({behavior:'smooth',block:'start'});}if(disable){if(!confirm('هل تريد إخفاء هذا المنتج من واجهة المتجر؟'))return;try{await api(`/api/admin/products/${disable.dataset.disableProduct}`,{method:'DELETE'});toast('تم إخفاء المنتج');loadProducts()}catch(err){toast(err.message)}}});
+$('#adminProductList').addEventListener('click',async e=>{const edit=e.target.closest('[data-edit-product]'),disable=e.target.closest('[data-disable-product]');if(edit){const p=admin.products.find(x=>String(x.id)===edit.dataset.editProduct);if(!p)return;resetProductForm();admin.editingId=p.id;$('input[name="productId"]').value=p.id;$('input[name="title"]').value=p.title;$('input[name="category"]').value=p.category;$('input[name="price"]').value=p.price;$('input[name="compareAtPrice"]').value=p.compare_at_price??'';$('input[name="stock"]').value=p.stock??'';$('textarea[name="description"]').value=p.description||'';$('input[name="featured"]').checked=p.featured;$('input[name="active"]').checked=p.active;admin.colors=p.colors||[];admin.existingImages=p.images||[];admin.offers=p.offers||[];admin.optionGroups=Array.isArray(p.option_groups)?JSON.parse(JSON.stringify(p.option_groups)):[];loadPhoneSelectionFromGroups();renderOptionGroups();renderChosenColors();renderImages();renderOffers();$('#productFormTitle').textContent='تعديل: '+p.title;$('#saveProductBtn').innerHTML='حفظ التعديلات <span>✓</span>';document.querySelector('.product-editor').scrollIntoView({behavior:'smooth',block:'start'});}if(disable){if(!confirm('هل تريد إخفاء هذا المنتج من واجهة المتجر؟'))return;try{await api(`/api/admin/products/${disable.dataset.disableProduct}`,{method:'DELETE'});toast('تم إخفاء المنتج');loadProducts()}catch(err){toast(err.message)}}});
 async function uploadNewImages(){if(!admin.newFiles.length)return [];const fd=new FormData();admin.newFiles.forEach(f=>fd.append('images',f));const r=await api('/api/admin/media',{method:'POST',body:fd});return r.images.map(x=>x.url)}
 $('#productForm').addEventListener('submit',async e=>{e.preventDefault();const f=new FormData(e.currentTarget),btn=$('#saveProductBtn');btn.disabled=true;btn.textContent='جارٍ الحفظ...';try{const uploaded=await uploadNewImages();const body={title:f.get('title'),category:f.get('category'),price:f.get('price'),compareAtPrice:f.get('compareAtPrice')||null,stock:f.get('stock')||null,description:f.get('description'),featured:f.has('featured'),active:f.has('active'),colors:admin.colors,images:[...admin.existingImages,...uploaded],offers:admin.offers,optionGroups:admin.optionGroups};const url=admin.editingId?`/api/admin/products/${admin.editingId}`:'/api/admin/products';await api(url,{method:admin.editingId?'PUT':'POST',body:JSON.stringify(body)});message('#productFormMessage','تم حفظ المنتج بنجاح.',true);toast('تم حفظ المنتج وتحديث المتجر');resetProductForm();await loadProducts();}catch(err){message('#productFormMessage',err.message);toast(err.message)}finally{btn.disabled=false;btn.innerHTML=admin.editingId?'حفظ التعديلات <span>✓</span>':'حفظ المنتج <span>✓</span>'}});
 
@@ -66,12 +150,56 @@ async function loadReviews(){
 }
 $('#reviewsTable').addEventListener('click',async e=>{const b=e.target.closest('[data-review-action]');if(!b)return;const id=b.dataset.reviewId,action=b.dataset.reviewAction;try{if(action==='delete'){if(!confirm('هل تريد حذف هذا التقييم نهائياً؟'))return;await api(`/api/admin/reviews/${id}`,{method:'DELETE',body:'{}'});}else{await api(`/api/admin/reviews/${id}`,{method:'PATCH',body:JSON.stringify({approved:action==='approve'})});}await loadReviews();toast('تم تحديث التقييم');}catch(err){toast(err.message)}});
 $('#refreshReviews').addEventListener('click',loadReviews);
-async function loadTelegram(){try{const c=await api('/api/admin/telegram');$('#tokenSavedLabel').textContent=c.configured?c.tokenMasked:'لم يتم حفظ توكن بعد.';$('#groupChatId').value=c.groupChatId;$('#telegramEnabled').checked=c.enabled;$('#telegramStatusPill').className=`status-pill ${c.configured?'online':'offline'}`;$('#telegramStatusPill').innerHTML=`<i></i> ${c.configured?'الإعداد محفوظ':'غير مربوط'}`;await loadTelegramLogs()}catch(e){toast(e.message)}}
-$('#telegramForm').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/admin/telegram',{method:'PUT',body:JSON.stringify({botToken:$('#botToken').value,groupChatId:$('#groupChatId').value,enabled:$('#telegramEnabled').checked})});$('#botToken').value='';message('#telegramMessage','تم حفظ الإعدادات. لن يظهر التوكن مرة أخرى في الصفحة.',true);toast('تم حفظ إعدادات Telegram مشفرة');await loadTelegram()}catch(err){message('#telegramMessage',err.message)}});
-$('#testTelegramConnection').addEventListener('click',async()=>{const el=$('#telegramTestResult');el.textContent='جارٍ اختبار الاتصال...';try{const r=await api('/api/admin/telegram/test-connection',{method:'POST',body:'{}'});el.textContent=`✅ متصل بنجاح — البوت @${r.botName}`;$('#telegramStatusPill').className='status-pill online';$('#telegramStatusPill').innerHTML='<i></i> متصل';}catch(e){el.textContent=`❌ فشل الاتصال: ${e.message}`;$('#telegramStatusPill').className='status-pill offline';$('#telegramStatusPill').innerHTML='<i></i> فشل الاتصال'}});
-$('#testTelegramMessage').addEventListener('click',async()=>{const el=$('#telegramTestResult');el.textContent='جارٍ إرسال الرسائل الاختبارية...';try{const r=await api('/api/admin/telegram/test-message',{method:'POST',body:'{}'});el.textContent=r.sent.map(x=>`${x.id}: ${x.ok?'✅ تم الإرسال':'❌ '+x.error}`).join(' · ');await loadTelegramLogs()}catch(e){el.textContent=`❌ ${e.message}`}});
-$('#setupTelegramWebhook').addEventListener('click',async()=>{const el=$('#telegramTestResult');el.textContent='جارٍ ضبط Webhook...';try{const r=await api('/api/admin/telegram/webhook',{method:'POST',body:'{}'});el.textContent=`✅ تم تفعيل Webhook: ${r.url}`}catch(e){el.textContent=`❌ ${e.message}`}});
-$('#useLocalTelegramPolling').addEventListener('click',async()=>{const el=$('#telegramTestResult');if(!confirm('سيتم حذف Webhook الحالي للبوت وتحويل الاستقبال إلى هذا الجهاز المحلي. إذا كان المتجر مستضافاً على Render فستتوقف أزرار Telegram هناك حتى تعيد تفعيل Webhook. هل تريد المتابعة؟'))return;el.textContent='جارٍ تحويل استقبال Telegram إلى الوضع المحلي...';try{const r=await api('/api/admin/telegram/local-polling',{method:'POST',body:'{}'});el.textContent=`✅ ${r.message} راقب نافذة الخادم للتأكد من ظهور Local long polling enabled.`}catch(e){el.textContent=`❌ ${e.message}`}});
+async function loadTelegram(){
+  try{
+    const c=await api('/api/admin/telegram');
+    $('#tokenSavedLabel').textContent=c.tokenReadable?'التوكن محفوظ ويمكن فك تشفيره.':c.configured?'يوجد توكن محفوظ، لكن الخادم لا يستطيع قراءته.':'لم يتم حفظ توكن بعد.';
+    $('#groupChatId').value=c.groupChatId;$('#telegramEnabled').checked=c.enabled;
+    const warning=$('#telegramTokenWarning');
+    if(!c.encryptionKeyReady){
+      warning.hidden=false;
+      warning.textContent='مفتاح APP_ENCRYPTION_KEY غير مضبوط أو غير صالح في بيئة الاستضافة. استعد المفتاح الأصلي في إعدادات Vercel قبل حفظ أي توكن. لا تنشئ مفتاحاً عشوائياً ولا ترسل قيمته لأحد.';
+    }else if(c.tokenNeedsReentry){
+      warning.hidden=false;
+      warning.textContent='تنبيه: التوكن القديم محفوظ لكنه غير قابل لفك التشفير بالمفتاح الحالي. لا تغيّر APP_ENCRYPTION_KEY ولا ترسل التوكن هنا. أدخل Bot Token الصحيح من BotFather في الحقل أعلاه ثم اضغط «حفظ إعدادات Telegram»؛ سيُحفظ التوكن الجديد مشفراً بالمفتاح الموجود حالياً، مع إبقاء المجموعة والـWebhook كما هما.';
+    }else if(!c.webhookSecretConfigured||!c.publicBaseUrlConfigured){
+      warning.hidden=false;
+      warning.textContent=`التوكن ${c.tokenReadable?'سليم':'غير محفوظ بعد'}، لكن استقبال أزرار الطلبات يحتاج إعداد PUBLIC_BASE_URL و TELEGRAM_WEBHOOK_SECRET في بيئة Vercel، ثم تفعيل Webhook.`;
+    }else{warning.hidden=true;warning.textContent='';}
+    const ready=Boolean(c.configured&&c.tokenReadable&&c.groupChatId);
+    $('#telegramStatusPill').className=`status-pill ${ready?'online':'offline'}`;
+    $('#telegramStatusPill').innerHTML=`<i></i> ${ready?'التوكن قابل للقراءة':'يحتاج إصلاح الربط'}`;
+    await loadTelegramLogs();
+  }catch(e){toast(e.message)}
+}
+$('#telegramForm').addEventListener('submit',async e=>{
+  e.preventDefault();
+  const enteredToken=$('#botToken').value.trim();
+  try{
+    const result=await api('/api/admin/telegram',{method:'PUT',body:JSON.stringify({botToken:enteredToken,groupChatId:$('#groupChatId').value,enabled:$('#telegramEnabled').checked})});
+    $('#botToken').value='';
+    message('#telegramMessage',enteredToken?'تم استبدال التوكن وإعادة تشفيره بالمفتاح الحالي. اختبر الاتصال ثم أعد ضبط Webhook عند الحاجة.':'تم حفظ إعدادات المجموعة دون تغيير التوكن.',true);
+    toast(result.tokenReplaced?'تم حفظ التوكن الجديد بأمان':'تم حفظ إعدادات Telegram');
+    await loadTelegram();
+  }catch(err){message('#telegramMessage',err.message)}
+});
+function renderTelegramDiagnostics(result){
+  const host=$('#telegramDiagnostics');if(!host)return;
+  host.hidden=false;
+  host.innerHTML=(result.checks||[]).map(check=>`<div class="telegram-diagnostic-row"><span class="${check.ok?'ok':'bad'}">${check.ok?'✓':'✕'}</span><div><b>${esc(check.label)}</b><br><span>${esc(check.detail||'')}</span></div></div>`).join('')||'<div class="muted-note">لم تصل نتيجة التشخيص.</div>';
+  if(result.nextStep){const p=document.createElement('p');p.className='muted-note';p.textContent=result.nextStep;host.appendChild(p)}
+}
+$('#testTelegramConnection').addEventListener('click',async()=>{
+  const el=$('#telegramTestResult');el.textContent='جارٍ فحص التوكن والمجموعة وصلاحية البوت والـWebhook...';
+  try{
+    const result=await api('/api/admin/telegram/diagnose',{method:'POST',body:'{}'});
+    renderTelegramDiagnostics(result);
+    el.textContent=result.ok?'✅ اجتاز الربط الفحوصات الأساسية. أرسل رسالة اختبارية للتأكد من وصولها للمجموعة.':'⚠️ اكتمل التشخيص؛ راجع الخطوات التي تحمل علامة ✕ أدناه.';
+    await loadTelegram();
+  }catch(e){el.textContent=`❌ تعذر إجراء التشخيص: ${e.message}`}
+});
+$('#testTelegramMessage').addEventListener('click',async()=>{const el=$('#telegramTestResult');el.textContent='جارٍ إرسال رسالة اختبارية إلى مجموعة المتجر...';try{const r=await api('/api/admin/telegram/test-message',{method:'POST',body:'{}'});el.textContent=r.sent.map(x=>`${x.ok?'✅ تم الإرسال':'❌ '+x.error}`).join(' · ');await loadTelegramLogs()}catch(e){el.textContent=`❌ ${e.message}`}});
+$('#setupTelegramWebhook').addEventListener('click',async()=>{const el=$('#telegramTestResult');el.textContent='جارٍ ضبط Webhook على عنوان المتجر المنشور...';try{const r=await api('/api/admin/telegram/webhook',{method:'POST',body:'{}'});el.textContent=`✅ تم ضبط Webhook: ${r.url}. افحص التشخيص مجدداً للتأكد من عدم وجود أخطاء.`;await loadTelegram()}catch(e){el.textContent=`❌ ${e.message}`}});
 async function loadTelegramLogs(){try{const rows=await api('/api/admin/telegram/logs');$('#telegramLogs').innerHTML=rows.length?rows.map(r=>`<div class="log-row"><span><b>${esc(r.event==='new_order'?'إشعار طلب جديد':r.event==='order_status_callback'?'تحديث حالة من Telegram':r.event)}</b><small>${esc(r.recipient||'—')} · ${formatDate(r.created_at)}</small><small>${esc(r.details||'')}</small></span><b class="${r.status==='sent'||r.status==='success'?'log-ok':'log-fail'}">${r.status==='sent'||r.status==='success'?'نجاح':'فشل'}</b></div>`).join(''):'<div class="muted-note">لا توجد سجلات بعد.</div>'}catch{}}
 $('#refreshTelegramLogs').addEventListener('click',loadTelegramLogs);
 

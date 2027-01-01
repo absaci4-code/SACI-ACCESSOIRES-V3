@@ -14,7 +14,7 @@ import { pool } from './db.mjs';
 import { calculateItem, isFreeShipping } from './pricing.mjs';
 import { encryptSecret, decryptSecret, sha256, signCallback, verifyCallback } from './security.mjs';
 import { isTelegramGroupAdmin } from './telegram-auth.mjs';
-import { validateTelegramConfigInput, telegramConfigDatabaseError } from './telegram-config.mjs';
+import { validateTelegramConfigInput, telegramConfigDatabaseError, describeTelegramTokenState } from './telegram-config.mjs';
 import { validateReviewInput } from './reviews.mjs';
 import { normalizeAlgerianPhone } from './phone.mjs';
 import { normalizeSocialLink, SOCIAL_PLATFORMS } from './social-links.mjs';
@@ -114,23 +114,33 @@ async function getTelegramConfig({ decryptToken = true } = {}) {
   let token = null, tokenError = null;
   if (decryptToken && row.bot_token_enc) {
     try { token = decryptSecret(row.bot_token_enc); }
-    catch {
-      tokenError = 'تعذر فك تشفير Bot Token المحفوظ. تحقق من أن APP_ENCRYPTION_KEY هو المفتاح الأصلي نفسه الذي استُخدم عند حفظ التوكن؛ لا تنشئ مفتاحاً جديداً ولا تحفظ توكناً جديداً قبل التأكد.';
-      console.error('[Telegram] Stored Bot Token could not be decrypted; verify the original APP_ENCRYPTION_KEY.');
+    catch (error) {
+      tokenError = String(error?.message||'').includes('APP_ENCRYPTION_KEY')
+        ? 'مفتاح APP_ENCRYPTION_KEY غير مضبوط أو غير صالح في بيئة الخادم.'
+        : 'تعذر فك تشفير Bot Token المحفوظ (Unsupported state or unable to authenticate data). غالباً المفتاح الحالي لا يطابق المفتاح الذي شُفّر به التوكن.';
+      console.error('[Telegram] Stored Bot Token decryption failed; verify the original APP_ENCRYPTION_KEY or re-enter the bot token in the admin panel.');
     }
   }
   return { ...row, token, tokenError };
 }
-async function telegramCall(method, payload={}, timeoutMs=20000) {
-  const config = await getTelegramConfig();
-  if (config.tokenError) throw new Error(config.tokenError);
-  if (!config.token) throw new Error('أدخل Bot Token أولاً من إعدادات Telegram.');
-  const response = await fetch(`https://api.telegram.org/bot${config.token}/${method}`, {
+async function telegramApiRequest(token, method, payload={}, timeoutMs=20000) {
+  if (!token) throw new Error('Bot Token غير متاح.');
+  const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload), signal: AbortSignal.timeout(timeoutMs)
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok || !data.ok) throw new Error(data.description || `Telegram API error (${response.status})`);
   return data.result;
+}
+async function telegramCall(method, payload={}, timeoutMs=20000) {
+  const config = await getTelegramConfig();
+  if (config.tokenError) throw new Error(config.tokenError);
+  if (!config.token) throw new Error('أدخل Bot Token أولاً من إعدادات Telegram.');
+  return telegramApiRequest(config.token, method, payload, timeoutMs);
+}
+function telegramEncryptionKeyReady(){
+  try { const probe='saci-telegram-key-health-check'; return decryptSecret(encryptSecret(probe))===probe; }
+  catch { return false; }
 }
 async function logNotification(orderId, recipient, event, status, details='') {
   try { await pool.query('INSERT INTO notification_logs(order_id,recipient,event,status,details) VALUES($1,$2,$3,$4,$5)', [orderId, recipient, event, status, String(details).slice(0,1000)]); } catch (e) { console.error('Notification log error:', e.message); }
@@ -298,7 +308,7 @@ async function startLocalTelegramPolling() {
 }
 
 app.get('/api/health', async (_req, res) => {
-  try { await pool.query('SELECT 1'); json(res, { ok: true, database: 'connected', appVersion: '3.3.0' }); }
+  try { await pool.query('SELECT 1'); json(res, { ok: true, database: 'connected', appVersion: '3.3.1' }); }
   catch { json(res, { ok: false, database: 'unavailable' }, 503); }
 });
 
@@ -539,7 +549,22 @@ app.put('/api/admin/delivery',adminAuth,async(req,res,next)=>{try{
 app.delete('/api/admin/delivery',adminAuth,async(req,res,next)=>{try{await pool.query('DELETE FROM delivery_rates WHERE wilaya_code=$1 AND commune_name=$2',[req.body.wilayaCode,req.body.communeName||'']);json(res,{ok:true});}catch(e){next(e);}});
 app.get('/api/admin/communes',adminAuth,async(req,res,next)=>{try{const r=await pool.query('SELECT name_ar FROM communes WHERE wilaya_code=$1 ORDER BY name_ar',[req.query.wilaya]);json(res,r.rows.map(x=>x.name_ar));}catch(e){next(e);}});
 
-app.get('/api/admin/telegram',adminAuth,async(_req,res,next)=>{try{const c=await getTelegramConfig({decryptToken:false});json(res,{configured:Boolean(c.bot_token_enc),tokenMasked:c.bot_token_enc?'•••••••• (محفوظ بأمان)':'غير محفوظ',groupChatId:c.group_chat_id||'',enabled:c.notifications_enabled,webhookSecretConfigured:Boolean(process.env.TELEGRAM_WEBHOOK_SECRET)});}catch(e){next(e);}});
+app.get('/api/admin/telegram',adminAuth,async(_req,res,next)=>{
+  try{
+    const c=await getTelegramConfig();
+    const configured=Boolean(c.bot_token_enc);
+    const tokenReadable=Boolean(c.token);
+    const encryptionKeyReady=telegramEncryptionKeyReady();
+    const tokenState=describeTelegramTokenState({tokenSaved:configured,tokenReadable,encryptionKeyReady});
+    json(res,{
+      configured,tokenReadable,tokenNeedsReentry:tokenState.needsReentry,tokenState:tokenState.state,tokenStateMessage:tokenState.message,
+      tokenMasked:tokenReadable?'•••••••• (مقروء بالمفتاح الحالي)':configured?'محفوظ لكن تعذر فك تشفيره':'غير محفوظ',
+      tokenError:c.tokenError||'',groupChatId:c.group_chat_id||'',enabled:Boolean(c.notifications_enabled),
+      encryptionKeyReady,webhookSecretConfigured:Boolean(process.env.TELEGRAM_WEBHOOK_SECRET),
+      publicBaseUrlConfigured:/^https:\/\//i.test(String(process.env.PUBLIC_BASE_URL||''))
+    });
+  }catch(e){next(e);}
+});
 app.put('/api/admin/telegram',adminAuth,async(req,res)=>{
   const input=validateTelegramConfigInput(req.body||{});
   if(!input.ok)return json(res,{error:input.error,code:'TELEGRAM_INPUT_INVALID'},400);
@@ -560,7 +585,7 @@ app.put('/api/admin/telegram',adminAuth,async(req,res)=>{
       ON CONFLICT(id) DO UPDATE SET bot_token_enc=EXCLUDED.bot_token_enc,group_chat_id=EXCLUDED.group_chat_id,notifications_enabled=EXCLUDED.notifications_enabled,updated_at=NOW()`,
       [encrypted,group,req.body?.enabled!==false]);
     void startLocalTelegramPolling();
-    return json(res,{ok:true,message:'تم حفظ إعدادات Telegram المشفرة للمجموعة. صلاحية الأزرار لجميع مشرفي المجموعة.'});
+    return json(res,{ok:true,tokenReplaced:Boolean(token),message:token?'تم حفظ التوكن الجديد مشفراً بالمفتاح الحالي.':'تم حفظ إعدادات Telegram دون تغيير التوكن.'});
   }catch(e){
     console.error('Telegram configuration save failed:',{code:e.code||'UNKNOWN',message:e.message});
     const mapped=telegramConfigDatabaseError(e.code);
@@ -568,6 +593,50 @@ app.put('/api/admin/telegram',adminAuth,async(req,res)=>{
   }
 });
 app.post('/api/admin/telegram/test-connection',adminAuth,async(_req,res,next)=>{try{const me=await telegramCall('getMe');json(res,{ok:true,botName:me.username,firstName:me.first_name});}catch(e){json(res,{ok:false,error:e.message},400);}});
+app.post('/api/admin/telegram/diagnose',adminAuth,async(_req,res)=>{
+  const checks=[];
+  const add=(label,ok,detail)=>checks.push({label,ok:Boolean(ok),detail:String(detail||'')});
+  const keyReady=telegramEncryptionKeyReady();
+  add('مفتاح التشفير في هذه البيئة',keyReady,keyReady?'المفتاح مضبوط ويعمل. لم يتم عرض قيمته.':'APP_ENCRYPTION_KEY مفقود أو غير صالح في بيئة الخادم.');
+  let config;
+  try{config=await getTelegramConfig();}
+  catch(error){add('قراءة إعدادات Telegram',false,error.message);return json(res,{ok:false,checks,nextStep:'تحقق من اتصال قاعدة البيانات ثم أعد التشخيص.'});}
+  add('وجود Bot Token محفوظ',Boolean(config.bot_token_enc),config.bot_token_enc?'يوجد توكن مشفر في قاعدة البيانات.':'لم يتم حفظ Bot Token.');
+  add('فك تشفير Bot Token',Boolean(config.token),config.token?'يمكن للخادم قراءة التوكن بالمفتاح الحالي.':config.tokenError||'أدخل Bot Token في لوحة الإدارة.');
+  if(!config.token){
+    return json(res,{ok:false,checks,nextStep:config.bot_token_enc?'أعد إدخال Bot Token الصحيح من BotFather في حقل Telegram داخل لوحة الإدارة ثم اضغط حفظ. لا تغيّر APP_ENCRYPTION_KEY ولا ترسل التوكن لأحد.':'أدخل Bot Token وChat ID في لوحة الإدارة ثم احفظ.'});
+  }
+  let me=null;
+  try{me=await telegramApiRequest(config.token,'getMe');add('اتصال Telegram Bot API',true,`البوت @${me.username||me.first_name||'متصل'} استجاب بنجاح.`);}
+  catch(error){add('اتصال Telegram Bot API',false,error.message);return json(res,{ok:false,checks,nextStep:'تحقق من صحة التوكن أو حالة البوت واتصال الشبكة، ثم أعد الاختبار.'});}
+  const groupId=String(config.group_chat_id||'');
+  add('معرّف مجموعة Telegram',Boolean(groupId),groupId?'تم العثور على Chat ID محفوظ.':'أدخل Chat ID الرقمي للمجموعة في إعدادات Telegram.');
+  if(groupId){
+    try{
+      const chat=await telegramApiRequest(config.token,'getChat',{chat_id:groupId});
+      add('الوصول إلى مجموعة المتجر',true,`المجموعة ${chat.title||chat.id} متاحة للبوت (${chat.type||'chat'}).`);
+      try{
+        const botMember=await telegramApiRequest(config.token,'getChatMember',{chat_id:groupId,user_id:me.id});
+        const botAdmin=['creator','administrator'].includes(botMember.status);
+        add('صلاحية البوت داخل المجموعة',botAdmin,botAdmin?'البوت مشرف في المجموعة.':'البوت ليس مشرفاً؛ أضفه مشرفاً للمجموعة حتى يستطيع التحقق من صلاحيات مديري الطلبات.');
+      }catch(error){add('صلاحية البوت داخل المجموعة',false,error.message);}
+    }catch(error){add('الوصول إلى مجموعة المتجر',false,error.message);}
+  }
+  try{
+    const info=await telegramApiRequest(config.token,'getWebhookInfo');
+    const expected=String(process.env.PUBLIC_BASE_URL||'').replace(/\/$/,'')+'/api/telegram/webhook';
+    const hasUrl=Boolean(info.url);
+    const matching=Boolean(expected.startsWith('https://')&&info.url===expected);
+    add('Webhook نشط',hasUrl,hasUrl?`عنوان الاستقبال الحالي: ${info.url}`:'لا يوجد Webhook نشط للبوت.');
+    if(hasUrl&&process.env.PUBLIC_BASE_URL)add('Webhook يطابق رابط المتجر',matching,matching?'Webhook يشير إلى رابط المتجر المحدد.':`الرابط المسجل لا يطابق PUBLIC_BASE_URL الحالي (${expected}).`);
+    add('سر Webhook في بيئة الاستضافة',Boolean(process.env.TELEGRAM_WEBHOOK_SECRET),process.env.TELEGRAM_WEBHOOK_SECRET?'السر مضبوط دون عرضه.':'TELEGRAM_WEBHOOK_SECRET غير مضبوط في بيئة الاستضافة.');
+    if(info.last_error_message)add('آخر خطأ استقبال من Telegram',false,info.last_error_message);
+    else add('آخر حالة استقبال من Telegram',true,`لا يوجد خطأ حديث مسجل. التحديثات المعلقة: ${Number(info.pending_update_count||0)}.`);
+  }catch(error){add('فحص Webhook',false,error.message);}
+  const ok=checks.every(check=>check.ok);
+  const nextStep=ok?'الربط الأساسي سليم. اضغط «إرسال رسالة اختبارية» ثم أنشئ طلباً تجريبياً صغيراً وتحقق من ظهور أزراره.':'راجع أول خطوة تحمل علامة ✕، أصلحها، ثم أعد التشخيص. لا تغيّر مفاتيح التشفير ولا تحذف Webhook يدوياً.';
+  json(res,{ok,checks,nextStep});
+});
 app.post('/api/admin/telegram/test-message',adminAuth,async(_req,res,next)=>{try{const c=await getTelegramConfig();if(!c.bot_token_enc)throw new Error('احفظ Bot Token من إعدادات Telegram أولاً.');if(!c.group_chat_id)throw new Error('احفظ Group Chat ID الرقمي للمجموعة أولاً.');if(!c.token)throw new Error('تعذر قراءة Bot Token؛ تحقق من APP_ENCRYPTION_KEY ولا تغيّره بعد حفظ التوكن.');const me=await telegramCall('getMe');const sent=[];try{await telegramCall('sendMessage',{chat_id:c.group_chat_id,text:`✅ رسالة اختبار من ${me.first_name}\nربط مجموعة SACI ACCESSOIRES مع Telegram يعمل.`});sent.push({id:c.group_chat_id,ok:true});}catch(e){sent.push({id:c.group_chat_id,ok:false,error:e.message});}json(res,{ok:sent.some(x=>x.ok),sent});}catch(e){json(res,{ok:false,error:e.message},400);}});
 app.post('/api/admin/telegram/webhook',adminAuth,async(req,res,next)=>{try{const base=String(process.env.PUBLIC_BASE_URL||'');if(!base.startsWith('https://'))return json(res,{error:'يجب نشر الموقع على HTTPS أولاً؛ لا يمكن تفعيل Webhook على localhost'},400);if(!process.env.TELEGRAM_WEBHOOK_SECRET)return json(res,{error:'TELEGRAM_WEBHOOK_SECRET غير مضبوط'},400);const c=await getTelegramConfig();const url=`${base.replace(/\/$/,'')}/api/telegram/webhook`;await telegramCall('setWebhook',{url,secret_token:process.env.TELEGRAM_WEBHOOK_SECRET,allowed_updates:['callback_query']});process.env.TELEGRAM_UPDATE_MODE='webhook';json(res,{ok:true,url});}catch(e){json(res,{error:e.message},400);}});
 app.post('/api/admin/telegram/local-polling',adminAuth,async(_req,res)=>{try{const c=await getTelegramConfig();if(!c.token)return json(res,{error:'احفظ Bot Token أولاً.'},400);await telegramCall('deleteWebhook',{drop_pending_updates:false});process.env.TELEGRAM_UPDATE_MODE='polling';telegramPollingStop=false;void startLocalTelegramPolling();json(res,{ok:true,message:'تم تحويل البوت إلى الاستقبال المحلي. سيتم تحديث الطلبات من Telegram إلى قاعدة البيانات.'});}catch(e){json(res,{error:e.message},400);}});
@@ -702,5 +771,5 @@ export { app };
 // Long polling is intentionally disabled there; Telegram callbacks must use the HTTPS webhook.
 if (!process.env.VERCEL) {
   const port=Number(process.env.PORT||3000);
-  app.listen(port,'0.0.0.0',()=>{ console.log(`SACI ACCESSOIRES V3.3.0 listening on ${port}`); void startLocalTelegramPolling(); });
+  app.listen(port,'0.0.0.0',()=>{ console.log(`SACI ACCESSOIRES V3.3.1 listening on ${port}`); void startLocalTelegramPolling(); });
 }

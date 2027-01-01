@@ -1,7 +1,9 @@
-SACI ACCESSOIRES V3.3.0 FULL UPDATE
+SACI ACCESSOIRES V3.3.1 UPDATE
 
 Included: guided landing designer, responsive landing templates, automatic product data binding, draft preview/publish flow, dependent product options (brand/model), database schema migration, immediate Telegram callback acknowledgement with group-admin authorization, Telegram token-decryption diagnostics, tests and Arabic installation guide.
 
 Preservation: no .env, no node_modules, no database export, no backup deletion, no Git operation. Existing products, orders, old landing rows, Telegram configuration and webhook settings are not intentionally reset or deleted.
 
 Run: npm.cmd run migrate ; npm.cmd run check ; npm.cmd test
+
+V3.3.1: visual phone model picker, per-product compatible models, Telegram token health diagnostics, full webhook/group diagnostics, production webhook UI safety.
